@@ -10,8 +10,10 @@ tree. Nothing is invented: every property below is present in a file in the repo
 
 | File | Profile | Tracked in git |
 |---|---|---|
-| `src/main/resources/application.yml` | default | Modified in working tree (uncommitted changes at time of writing) |
-| `src/main/resources/application-dev.yml` | `dev` | Untracked (new, uncommitted) |
+| `src/main/resources/application.yml` | default | Yes |
+| `src/main/resources/application-dev.yml` | `dev` | Yes |
+| `src/main/resources/route.yml` | default (imported) | Yes |
+| `src/main/resources/keystore.p12` | — (TLS test material) | Yes (development/testing only, see below) |
 
 ## Default profile (`application.yml`)
 
@@ -130,13 +132,126 @@ properties are configured in this module, so Spring Boot defaults apply (health 
 exposed over HTTP; Prometheus registry available at the default `/actuator/prometheus`
 path once exposure is enabled — exposure is **not** currently configured).
 
+## HTTPS test keystore (development/testing only)
+
+> **WARNING — development and testing use only.** The committed
+> `src/main/resources/keystore.p12` contains a **self-signed** certificate and its private
+> key. It is **not suitable for production**: the certificate is not issued by a trusted
+> certificate authority, the private key is public to everyone with repository access, and
+> the committed password (`changeit`) is not a production secret. **The committed keystore
+> must never be reused in production.** Production must use an organization-approved
+> certificate with a securely provisioned private key (for example from a vault or a K8s
+> Secret mounted via `ATM_SSL_KEY_STORE`).
+
+### What is committed
+
+| Item | Value |
+|---|---|
+| File | `atm-gateway/src/main/resources/keystore.p12` |
+| Format | PKCS12 |
+| Alias | `atm-gateway` |
+| Key algorithm | RSA 3072-bit, signature `SHA256withRSA` |
+| Subject | `CN=localhost, OU=Development, O=BMI, C=IR` |
+| SubjectAlternativeName | `DNS:localhost`, `IP:127.0.0.1` |
+| Password | `changeit` (test-only, overridable) |
+| Validity | 1 year from generation date |
+
+The SAN entries are why the certificate is accepted for both `https://localhost:8443` and
+`https://127.0.0.1:8443`: TLS hostname verification checks the SAN extension, and this
+certificate lists both the `localhost` DNS name and the `127.0.0.1` IP address.
+
+### Configuration
+
+The default profile (`application.yml`, and identically `application-dev.yml`) references
+the keystore through environment variables with test-friendly defaults:
+
+```yaml
+server:
+  ssl:
+    enabled: ${ATM_HTTPS_ENABLED:true}
+    key-store: ${ATM_SSL_KEY_STORE:classpath:keystore.p12}
+    key-store-password: ${ATM_SSL_KEY_STORE_PASSWORD:changeit}
+    key-store-type: ${ATM_SSL_KEY_STORE_TYPE:PKCS12}
+    key-alias: ${ATM_SSL_KEY_ALIAS:atm-gateway}
+    client-auth: ${ATM_SSL_CLIENT_AUTH:none}
+```
+
+Environment-variable overrides: `ATM_SSL_KEY_STORE`, `ATM_SSL_KEY_STORE_PASSWORD`,
+`ATM_SSL_KEY_STORE_TYPE`, `ATM_SSL_KEY_ALIAS`, `ATM_SSL_CLIENT_AUTH`,
+`ATM_HTTPS_ENABLED` (set to `false` to disable TLS entirely), `ATM_HTTPS_PORT`.
+
+With `client-auth: none` the gateway does not request or verify client certificates, so
+**no truststore is required** — the (currently commented-out) `trust-store` properties in
+`application.yml` are only needed once per-terminal mTLS (`client-auth: need`) is rolled
+out. A *keystore* holds the server's own certificate + private key (what the gateway
+presents); a *truststore* holds the certificates the server trusts (what it verifies
+against). With `client-auth: none` there is nothing for the server to verify.
+
+### Inspecting the keystore
+
+```bash
+keytool -list -v \
+  -keystore atm-gateway/src/main/resources/keystore.p12 \
+  -storetype PKCS12 \
+  -storepass changeit
+```
+
+This prints the alias, subject, issuer, validity period, SAN entries, key algorithm, and
+fingerprints.
+
+### Starting and testing HTTPS locally
+
+Build and start the application (from the repository root):
+
+```bash
+mvn -f atm-gateway/pom.xml spring-boot:run
+```
+
+Then verify the HTTPS health endpoint:
+
+```bash
+curl -k https://localhost:8443/actuator/health
+```
+
+Expected response: `{"status":"UP"}` (health details are suppressed for unauthenticated
+callers).
+
+`curl -k` (`--insecure`) is needed because the certificate is **self-signed**: curl
+validates the server certificate against its trusted CA bundle, and a self-signed
+certificate is not in that bundle, so verification would fail with
+`SSL: no alternative certificate subject name matches...` / `self signed certificate`
+errors. `-k` skips that verification. It is acceptable for local testing against this
+known test certificate; it must never be used against production.
+
+### Generating a replacement test keystore
+
+If the committed keystore is lost, expires, or needs to be regenerated (for example with
+a different hostname), generate a new one with the same parameters:
+
+```bash
+keytool -genkeypair \
+  -alias atm-gateway \
+  -keyalg RSA -keysize 3072 \
+  -sigalg SHA256withRSA \
+  -storetype PKCS12 \
+  -keystore atm-gateway/src/main/resources/keystore.p12 \
+  -storepass changeit \
+  -dname "CN=localhost, OU=Development, O=BMI, C=IR" \
+  -ext "SAN=dns:localhost,ip:127.0.0.1" \
+  -validity 365
+```
+
+After regenerating, keep the alias (`atm-gateway`) and password (`changeit`) unchanged so
+the defaults in `application.yml` continue to match, or adjust the `ATM_SSL_*` environment
+variables accordingly.
+
 ## Known startup constraints (verified)
 
-1. **Default profile fails without TLS material.** `server.ssl.enabled` defaults to `true`
-   but no `server.ssl.certificate`/`key-store` is configured anywhere in the repository.
-   Verified startup error: `SSL is enabled but no trust material is configured for the
-   default host`. A certificate/key pair (or `ATM_HTTPS_ENABLED=false`) must be supplied
-   before the default profile can start.
+1. **Default profile requires TLS material.** `server.ssl.enabled` defaults to `true`. A
+   test keystore (`classpath:keystore.p12`, alias `atm-gateway`) is now committed for
+   development use — see "HTTPS test keystore" above — so the default profile starts out of
+   the box. For production, override `ATM_SSL_KEY_STORE`/`ATM_SSL_KEY_STORE_PASSWORD` (or
+   set `ATM_HTTPS_ENABLED=false`).
 2. **Route imports must resolve.** Both profiles import a route file from the classpath;
    the imported files must exist and any variables they reference must be provided, or
    context initialization fails.

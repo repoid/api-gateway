@@ -34,6 +34,9 @@ The repository is a two-module Maven reactor:
 - Configuration: [`src/main/resources/application.yml`](src/main/resources/application.yml)
   and the `dev` profile file
   [`src/main/resources/application-dev.yml`](src/main/resources/application-dev.yml).
+- Test TLS material: [`src/main/resources/keystore.p12`](src/main/resources/keystore.p12)
+  (self-signed, development/testing only — see
+  [Configuration → HTTPS test keystore](docs/configuration.md#https-test-keystore-developmenttesting-only)).
 - Route definitions are loaded through `spring.config.import` from separate route
   configuration files; their contents are outside the scope of this documentation.
 

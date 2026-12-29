@@ -9,9 +9,10 @@ spring:
   lifecycle:
     # Drain in-flight 2200 cash withdrawals (max 55s upstream + margin) before pod SIGTERM
     timeout-per-shutdown-phase: 65s
-  codec:
-    # Supports Profiler 4-8 MB JSON when inspected in filters; 100 MB/250 MB routes stay purely streamed
-    max-in-memory-size: 8MB
+  http:
+    codecs:
+      # Supports Profiler 4-8 MB JSON when inspected in filters; 100 MB/250 MB routes stay purely streamed
+      max-in-memory-size: 8MB
 
   cloud:
     gateway:
@@ -51,9 +52,9 @@ server:
     key-alias: ${ATM_SSL_KEY_ALIAS:atm-gateway}
     # Switch client-auth to 'need' and provide trust-store once per-terminal mTLS PKI is rolled out
     client-auth: ${ATM_SSL_CLIENT_AUTH:none}
-    trust-store: ${ATM_SSL_TRUST_STORE:}
-    trust-store-password: ${ATM_SSL_TRUST_STORE_PASSWORD:}
-    trust-store-type: ${ATM_SSL_TRUST_STORE_TYPE:PKCS12}
+    # trust-store: ${ATM_SSL_TRUST_STORE:}
+    # trust-store-password: ${ATM_SSL_TRUST_STORE_PASSWORD:}
+    # trust-store-type: ${ATM_SSL_TRUST_STORE_TYPE:PKCS12}
     protocol: TLS
     enabled-protocols:
       - TLSv1.2
