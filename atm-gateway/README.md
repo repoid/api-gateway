@@ -143,8 +143,10 @@ the full environment-variable reference.
 
 ## Docker
 
-The Docker architecture uses **two images**, both based on `amazoncorretto:25-alpine` so the
-build-time and runtime JVM are the same distribution and major version (Amazon Corretto 25):
+The Docker architecture uses **two images**, both based on `amazoncorretto:25-alpine`
+**pinned by digest** (`sha256:1124f698f69d…afd20b21a9dc` — the same digest in both
+Dockerfiles) so the build-time and runtime JVM are not merely the same distribution and
+major version but byte-identical Amazon Corretto 25 Alpine builds:
 
 1. **Build image** — root-level [`Dockerfile`](../Dockerfile), tagged `api-gateway-build:25`.
    It installs Maven 3.9.16 directly from the official Apache distribution (SHA-512 verified,
@@ -181,8 +183,9 @@ POMs are copied before sources, so a source-only change reuses the cached depend
 
 ### Why a dedicated Corretto build image
 
-- **Identical JDK for build and runtime** — both images are `amazoncorretto:25-alpine`, so
-  classes are compiled and executed by the same JVM vendor/major version.
+- **Identical JDK for build and runtime** — both images pin the same Corretto base-image
+  digest, so classes are compiled and executed by the exact same Corretto 25 build
+  (`25.0.5.1+2-LTS`, vendor Amazon.com Inc.).
 - **No foreign base images** — neither Eclipse Temurin nor an official `maven:*` image is
   used; Maven is installed into the Corretto image itself.
 - **Reproducibility** — the Maven version is pinned and its download is checksum-verified

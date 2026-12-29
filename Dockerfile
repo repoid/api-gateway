@@ -1,10 +1,13 @@
 # Dedicated Maven build image — Amazon Corretto JDK 25 (same distribution and major
 # version as every runtime image, so build-time and run-time JVMs are identical).
 #
+# The Corretto base image is pinned by digest so the builder and every runtime image
+# use byte-identical JDK layers (exact same Corretto 25 Alpine build).
+#
 # Build this image FIRST; runtime images consume its artifacts:
 #   docker build -f Dockerfile -t api-gateway-build:25 .
 #   docker build -f atm-gateway/Dockerfile -t atm-gateway:25 .
-FROM amazoncorretto:25-alpine
+FROM amazoncorretto:25-alpine@sha256:1124f698f69d2185828dbd1a1ebeb9aee21884ac64bed7af3deeafd20b21a9dc
 
 ARG MAVEN_VERSION=3.9.16
 ARG MAVEN_SHA512=831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6
