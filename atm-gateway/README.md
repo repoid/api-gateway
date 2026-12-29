@@ -152,9 +152,12 @@ major version but byte-identical Amazon Corretto 25 Alpine builds:
    It installs Maven 3.9.16 directly from the official Apache distribution (SHA-512 verified,
    no `apk maven` package, which would drag in a second JDK), copies the complete
    multi-module project into `/workspace`, and runs the full reactor build
-   (`mvn -B -ntp clean package`) including Spring Boot AOT processing. The resulting
-   artifacts (`cor-gateway/target/cor-gateway-1.0.0.jar`,
-   `atm-gateway/target/atm-gateway-1.0.0.jar`) live inside the image.
+   (`mvn -B -ntp clean package`) including Spring Boot AOT processing, plus a CycloneDX SBOM
+   of the whole dependency tree (`cyclonedx-maven-plugin:makeAggregateBom` → `target/bom.xml`).
+   Maven dependencies live in a BuildKit **cache mount** (`--mount=type=cache,target=/root/.m2`),
+   not in an image layer, which keeps the builder image ~25 % smaller (784 MB vs 1.05 GB).
+   The resulting artifacts (`cor-gateway/target/cor-gateway-1.0.0.jar`,
+   `atm-gateway/target/atm-gateway-1.0.0.jar`, `target/bom.xml`) live inside the image.
 2. **ATM runtime image** — [`Dockerfile`](Dockerfile), tagged `atm-gateway:25`. It consumes
    the already-built JAR from the build image via `ARG BUILD_IMAGE=api-gateway-build:25`,
    extracts it with Spring Boot's official **tools jarmode** into four separate Docker
@@ -181,7 +184,27 @@ docker build -f atm-gateway/Dockerfile --build-arg BUILD_IMAGE=my-build:25 -t at
 ```
 
 POMs are copied before sources, so a source-only change reuses the cached dependency layer
-(`dependency:go-offline`) and only re-runs compilation/packaging.
+(`dependency:go-offline`) and only re-runs compilation/packaging. With a warm Maven cache
+mount, a source-only change rebuilds in **~12 s**; a fully cached build completes in **<1 s**.
+
+### Build caching and reproducibility
+
+- The Maven repository is a **BuildKit cache mount**, shared by every normal build on the
+  machine and never baked into an image layer. Reproducibility is unaffected: all dependency
+  and plugin versions are pinned by the POMs, so a warm cache can only serve the exact same
+  artifacts a cold build would download.
+- `docker build --no-cache` re-runs every step **and gets an isolated (throwaway) Maven
+  cache**, so a `--no-cache` builder build takes as long as a cold build (~8.5 min here,
+  dominated by network downloads: the pinned Maven tarball and the full dependency set).
+  This is BuildKit behaviour, not a project regression — normal (non-`--no-cache`) builds
+  keep sharing the warm cache.
+- Cache mounts can be evicted by the Docker daemon's garbage collector under disk pressure
+  (observed on a disk-heavy host: the next source-change build then re-downloaded
+  dependencies, ~4 min, and re-warmed the cache). Builds remain correct in all cases —
+  only the duration changes.
+- The base-image digest update procedure is documented at the top of both Dockerfiles
+  (`ARG CORRETTO_IMAGE` is the single place to change the base per file; update both in one
+  commit).
 
 ### Why a dedicated Corretto build image
 
@@ -228,6 +251,59 @@ ENTRYPOINT ["java", "-jar", "application.jar"]
 
 The extracted layout is also AOT-cache/CDS friendly per the Spring Boot documentation; the
 existing build-time AOT processing (`SPRING_AOT_ENABLED=true`) is unchanged.
+
+### Container health check
+
+The runtime image declares a Docker-level `HEALTHCHECK` against the application's own
+`/actuator/health` endpoint (the only management endpoints exposed are `health` and
+`metrics`):
+
+```dockerfile
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD wget -q --no-check-certificate --spider -T 4 https://localhost:8443/actuator/health || exit 1
+```
+
+- busybox `wget` ships with the Corretto Alpine base — no extra packages.
+- `--no-check-certificate` is required because the container serves the committed
+  **self-signed test** certificate (busybox wget verifies TLS by default). Verified: the
+  probe still fails on connection errors and non-2xx responses, so it is a real health
+  signal, not a no-op. With a production keystore (proper CA) the flag could be dropped.
+- `--start-period=20s` covers the measured ~3 s AOT startup plus JVM warm-up; after the
+  start period the container reports `healthy`/`unhealthy` via `docker inspect` /
+  `docker ps`.
+
+### SBOM and vulnerability scanning
+
+- The builder generates a **CycloneDX 1.6** SBOM of the complete dependency tree
+  (104 components) with `org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom`
+  (build-time only; it adds no dependency to any artifact) and the runtime image ships it
+  at **`/app/sbom.cdx.xml`**.
+- Vulnerability scanning workflow (any machine with registry access to the trivy DB):
+
+  ```bash
+  docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+    aquasec/trivy:latest image atm-gateway:25
+  ```
+
+  Note: on networks where `ghcr.io`/`mirror.gcr.io` are blocked the trivy vulnerability DB
+  cannot be downloaded; the DB-free scanners still work and were verified clean:
+
+  ```bash
+  docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+    aquasec/trivy:latest image --scanners misconfig,secret --skip-db-update atm-gateway:25
+  ```
+
+### JVM and resource configuration
+
+- The JVM runs with **default container-aware ergonomics** — no memory flags are baked in.
+  With no container memory limit, `UseContainerSupport` is on and the heap sizes to 25 % of
+  host RAM (`MaxRAMPercentage=25.0` default); measured steady-state RSS is ~240–255 MiB.
+- With a memory limit the heap adapts automatically (verified: `-m 512m` →
+  `MaxHeapSize = 128 MiB` = 25 %). No `JAVA_TOOL_OPTIONS`/`-Xmx` wrapper is needed.
+- To tune memory in a deployment, pass standard options at runtime, e.g.
+  `docker run -e JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=60" ...` (the exec-form
+  `ENTRYPOINT` picks them up; the JVM stays PID 1 and graceful shutdown is unaffected).
+- CPU: no limits are baked in; set `--cpus`/`--memory` at deploy time as appropriate.
 
 ### Why `cor-gateway` has no runtime image
 

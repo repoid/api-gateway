@@ -17,7 +17,7 @@ Honest inventory of what `atm-gateway` is today versus what the
 | `dev` profile with TLS off by default | `application-dev.yml` (`ATM_DEV_HTTPS_ENABLED:false`) |
 | Route configuration import mechanism | `spring.config.import: classpath:route.yml` / `route-dev.yml` (route file contents out of documentation scope) |
 | Build-time AOT processing | `spring-boot:process-aot` + `copy-aot-output` in `atm-gateway/pom.xml`; generated sources/classes/resources are packaged into the boot jar and activate at runtime via `SPRING_AOT_ENABLED` |
-| Docker image | Root `Dockerfile` (Corretto 25 Maven build image `api-gateway-build:25`, Maven 3.9.16 pinned + SHA-512 verified, full-reactor `mvn -B -ntp clean package`) and `atm-gateway/Dockerfile` (runtime image `atm-gateway:25`, `amazoncorretto:25-alpine` pinned by digest, Spring Boot tools-jarmode layered extraction into 4 separate Docker layers — `dependencies`, `spring-boot-loader`, `snapshot-dependencies`, `application` — launched via `java -jar application.jar` (thin jar), non-root `appuser`, `EXPOSE 8443`, `ENV SPRING_AOT_ENABLED=true`, no Maven/sources/fat JAR); repo-root `.dockerignore` |
+| Docker image | Root `Dockerfile` (Corretto 25 Maven build image `api-gateway-build:25`, Maven 3.9.16 pinned + SHA-512 verified, full-reactor `mvn -B -ntp clean package` + CycloneDX SBOM via `cyclonedx-maven-plugin:makeAggregateBom`, Maven repo in a BuildKit cache mount `--mount=type=cache,target=/root/.m2`, base digest in `ARG CORRETTO_IMAGE`) and `atm-gateway/Dockerfile` (runtime image `atm-gateway:25`, same `amazoncorretto:25-alpine` digest via `ARG CORRETTO_IMAGE`, Spring Boot tools-jarmode layered extraction into 4 separate Docker layers — `dependencies`, `spring-boot-loader`, `snapshot-dependencies`, `application` — launched via `java -jar application.jar` (thin jar), ships `/app/sbom.cdx.xml` (104 components, CycloneDX 1.6), Docker `HEALTHCHECK` on `/actuator/health` (busybox wget, `--no-check-certificate` for the self-signed test cert), non-root `appuser`, `EXPOSE 8443`, `ENV SPRING_AOT_ENABLED=true`, default container-aware JVM ergonomics, no Maven/sources/fat JAR); repo-root `.dockerignore` |
 
 ## Verified behavior (at time of writing)
 
@@ -26,7 +26,7 @@ Honest inventory of what `atm-gateway` is today versus what the
 | `mvn -pl atm-gateway -am package -DskipTests` (offline) | **Passes** — produces `atm-gateway/target/atm-gateway-1.0.0.jar` with AOT-generated classes/resources bundled |
 | Default-profile startup | **Passes** — starts on port 8443 using the committed test keystore (`classpath:keystore.p12`); `/actuator/health` returns UP |
 | AOT-mode startup (`SPRING_AOT_ENABLED=true`) | **Passes** — context starts from generated AOT code (~2.7 s); health UP, metrics 200, route matching verified |
-| Docker image (`docker build` + `docker run`) | **Passes** — health UP, graceful shutdown on SIGTERM, runs as non-root `appuser` |
+| Docker image (`docker build` + `docker run`) | **Passes** — health UP, Docker `HEALTHCHECK` reports `healthy`, graceful shutdown on SIGTERM (exit 143, ~2 s), runs as non-root `appuser` (uid 10001), SBOM present at `/app/sbom.cdx.xml`, heap adapts to container limits (`-m 512m` → `MaxHeapSize` 128 MiB), steady-state RSS ~240–255 MiB, startup→health ~3.5 s; trivy misconfig/secret scan clean (vuln DB unreachable from this network — workflow documented in README) |
 | `dev`-profile startup | Not re-verified in this pass |
 | Tests | No test sources exist; `mvn test` runs zero tests |
 
