@@ -39,9 +39,9 @@ The repository is a two-module Maven reactor:
   [Configuration → HTTPS test keystore](docs/configuration.md#https-test-keystore-developmenttesting-only)).
 - Route definitions are loaded through `spring.config.import` from separate route
   configuration files; their contents are outside the scope of this documentation.
-- Container image: [`Dockerfile`](Dockerfile) (multi-stage, `amazoncorretto:25-alpine`
-  runtime) with the matching root-level [`.dockerignore`](../.dockerignore); build context
-  is the repository root — see [Docker](#docker).
+- Container images: the root-level [`Dockerfile`](../Dockerfile) (dedicated Amazon Corretto
+  Maven build image `api-gateway-build:25`) and [`Dockerfile`](Dockerfile) (ATM runtime
+  image), with the matching root-level [`.dockerignore`](../.dockerignore) — see [Docker](#docker).
 
 ## Documentation
 
@@ -143,29 +143,66 @@ the full environment-variable reference.
 
 ## Docker
 
-The image is built from [`atm-gateway/Dockerfile`](Dockerfile). The **build context is the
-repository root** (the Docker build resolves the multi-module reactor: root `pom.xml`,
-`cor-gateway`, `atm-gateway`), so always build from the repository root with `-f`:
+The Docker architecture uses **two images**, both based on `amazoncorretto:25-alpine` so the
+build-time and runtime JVM are the same distribution and major version (Amazon Corretto 25):
+
+1. **Build image** — root-level [`Dockerfile`](../Dockerfile), tagged `api-gateway-build:25`.
+   It installs Maven 3.9.16 directly from the official Apache distribution (SHA-512 verified,
+   no `apk maven` package, which would drag in a second JDK), copies the complete
+   multi-module project into `/workspace`, and runs the full reactor build
+   (`mvn -B -ntp clean package`) including Spring Boot AOT processing. The resulting
+   artifacts (`cor-gateway/target/cor-gateway-1.0.0.jar`,
+   `atm-gateway/target/atm-gateway-1.0.0.jar`) live inside the image.
+2. **ATM runtime image** — [`Dockerfile`](Dockerfile), tagged `atm-gateway:25`. It consumes
+   the already-built JAR from the build image via `ARG BUILD_IMAGE=api-gateway-build:25` and
+   adds nothing else: no Maven, no sources, no compilation. It runs as the non-root user
+   `appuser` (uid/gid 10001), exposes `8443`, and sets `SPRING_AOT_ENABLED=true`.
+
+### Image build sequence
+
+The build image must be built **first**; both commands run from the repository root (the
+build context is the repository root, and the root [`.dockerignore`](../.dockerignore) keeps
+the context small):
 
 ```bash
 # From the repository root
-docker build -f atm-gateway/Dockerfile -t atm-gateway:1.0.0 .
+docker build -f Dockerfile -t api-gateway-build:25 .        # 1. Corretto Maven build image + full reactor build
+docker build -f atm-gateway/Dockerfile -t atm-gateway:25 .  # 2. ATM runtime image from the build image
 ```
 
-The Dockerfile is a two-stage build:
-
-1. **Build stage** (`maven:3.9-eclipse-temurin-25`): runs the same Maven reactor build
-   (`mvn -pl atm-gateway -am package`), including AOT processing. Dependency coordinates
-   are copied first so source-only changes reuse the cached dependency layer.
-2. **Runtime stage** (`amazoncorretto:25-alpine`): contains only the fat jar
-   (`/app/app.jar`), runs as the non-root user `appuser` (uid/gid 10001), exposes `8443`,
-   and sets `SPRING_AOT_ENABLED=true` so the container starts in AOT mode. No Maven,
-   sources, or build files are present in the runtime image.
-
-Run the container with the HTTPS port published:
+To point the runtime image at a differently tagged build image:
 
 ```bash
-docker run -d --name atm-gateway -p 8443:8443 atm-gateway:1.0.0
+docker build -f atm-gateway/Dockerfile --build-arg BUILD_IMAGE=my-build:25 -t atm-gateway:25 .
+```
+
+POMs are copied before sources, so a source-only change reuses the cached dependency layer
+(`dependency:go-offline`) and only re-runs compilation/packaging.
+
+### Why a dedicated Corretto build image
+
+- **Identical JDK for build and runtime** — both images are `amazoncorretto:25-alpine`, so
+  classes are compiled and executed by the same JVM vendor/major version.
+- **No foreign base images** — neither Eclipse Temurin nor an official `maven:*` image is
+  used; Maven is installed into the Corretto image itself.
+- **Reproducibility** — the Maven version is pinned and its download is checksum-verified
+  inside the Dockerfile.
+- **Runtime hygiene** — the runtime image contains only the executable JAR; it never runs
+  Maven or compiles anything.
+
+### Why `cor-gateway` has no runtime image
+
+`cor-gateway` is a reusable **library** JAR (packaging `jar`, no Spring Boot application
+entry point); it is consumed as a Maven dependency of `atm-gateway` and is packaged into the
+ATM fat JAR by the reactor. It is not independently runnable, so it deliberately gets no
+standalone runtime image. When another module becomes a runnable Spring Boot application,
+add a sibling runtime Dockerfile that copies its JAR from the same `api-gateway-build:25`
+image via the same `BUILD_IMAGE` pattern — no changes to the build image are required.
+
+### Running the ATM container
+
+```bash
+docker run -d --name atm-gateway -p 8443:8443 atm-gateway:25
 ```
 
 The application binds `0.0.0.0` inside the container (Spring Boot default — `server.address`
@@ -213,7 +250,7 @@ docker run -d --name atm-gateway -p 8443:8443 \
   -e ATM_SSL_KEY_STORE=file:/certs/tls.p12 \
   -e ATM_SSL_KEY_STORE_PASSWORD="$KEY_STORE_PASSWORD" \
   -v /path/to/certs:/certs:ro \
-  atm-gateway:1.0.0
+  atm-gateway:25
 ```
 
 > **Test keystore restriction:** the keystore baked into the image is the committed

@@ -33,3 +33,7 @@ atm-gateway/target
 # Documentation not needed for the image build
 atm-gateway/docs
 atm-gateway/README.md
+
+# Dockerfiles themselves are not copied into any image
+Dockerfile
+atm-gateway/Dockerfile

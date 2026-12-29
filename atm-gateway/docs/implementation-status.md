@@ -17,7 +17,7 @@ Honest inventory of what `atm-gateway` is today versus what the
 | `dev` profile with TLS off by default | `application-dev.yml` (`ATM_DEV_HTTPS_ENABLED:false`) |
 | Route configuration import mechanism | `spring.config.import: classpath:route.yml` / `route-dev.yml` (route file contents out of documentation scope) |
 | Build-time AOT processing | `spring-boot:process-aot` + `copy-aot-output` in `atm-gateway/pom.xml`; generated sources/classes/resources are packaged into the boot jar and activate at runtime via `SPRING_AOT_ENABLED` |
-| Docker image | `atm-gateway/Dockerfile` (multi-stage: `maven:3.9-eclipse-temurin-25` build, `amazoncorretto:25-alpine` runtime, non-root `appuser`, `EXPOSE 8443`, `ENV SPRING_AOT_ENABLED=true`); repo-root `.dockerignore` |
+| Docker image | Root `Dockerfile` (Corretto 25 Maven build image `api-gateway-build:25`, Maven 3.9.16 pinned + SHA-512 verified, full-reactor `mvn -B -ntp clean package`) and `atm-gateway/Dockerfile` (runtime image `atm-gateway:25`, `amazoncorretto:25-alpine`, non-root `appuser`, `EXPOSE 8443`, `ENV SPRING_AOT_ENABLED=true`, no Maven/sources/compilation); repo-root `.dockerignore` |
 
 ## Verified behavior (at time of writing)
 

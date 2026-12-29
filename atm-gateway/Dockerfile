@@ -1,20 +1,12 @@
-# Build context: repository root (see .dockerignore at the root).
-# Build from the repository root:
-#   docker build -f atm-gateway/Dockerfile -t atm-gateway:1.0.0 .
+# ATM Gateway runtime image — Amazon Corretto JDK 25 (same distribution and major
+# version as the build image; see the root Dockerfile).
+#
+# The build image must be built first (build context = repository root):
+#   docker build -f Dockerfile -t api-gateway-build:25 .
+#   docker build -f atm-gateway/Dockerfile -t atm-gateway:25 .
+ARG BUILD_IMAGE=api-gateway-build:25
 
-FROM maven:3.9-eclipse-temurin-25 AS build
-WORKDIR /workspace
-
-# Resolve dependencies first so source-only changes reuse the cached layer
-COPY pom.xml ./
-COPY cor-gateway/pom.xml cor-gateway/pom.xml
-COPY atm-gateway/pom.xml atm-gateway/pom.xml
-RUN mvn -B -ntp dependency:go-offline -pl atm-gateway -am || true
-
-COPY cor-gateway/src cor-gateway/src
-COPY atm-gateway/src atm-gateway/src
-# Runs spring-boot:process-aot (prepare-package) and repackages the AOT-processed jar
-RUN mvn -B -ntp -pl atm-gateway -am package
+FROM ${BUILD_IMAGE} AS artifacts
 
 FROM amazoncorretto:25-alpine
 
@@ -23,7 +15,10 @@ RUN addgroup -g 10001 appgroup \
     && adduser -D -u 10001 -G appgroup -h /app -s /sbin/nologin appuser
 
 WORKDIR /app
-COPY --from=build --chown=appuser:appgroup /workspace/atm-gateway/target/atm-gateway-*.jar app.jar
+
+# Copy the already-built AOT-processed executable JAR from the build image.
+# No Maven, no sources, no compilation happen in this image.
+COPY --from=artifacts --chown=appuser:appgroup /workspace/atm-gateway/target/atm-gateway-*.jar app.jar
 
 USER appuser
 EXPOSE 8443
