@@ -37,3 +37,7 @@ build/
 
 ### Kilo agent ###
 .kilo/
+
+### Local environment / secrets (never commit) ###
+.env
+.env.*

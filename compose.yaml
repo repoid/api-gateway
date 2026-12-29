@@ -1,0 +1,166 @@
+# =============================================================================
+# DevOps Docker Compose deployment reference for the ATM Gateway.
+#
+# This file deploys the EXISTING runtime image (atm-gateway/Dockerfile ->
+# atm-gateway:25) with production-shaped resource limits, JVM options, TLS
+# secret mounting and graceful-shutdown tuning. It does not replace, rebuild
+# or modify the Docker image architecture in any way.
+#
+# Usage:
+#   1. Build the images per atm-gateway/README.md (Docker section).
+#   2. Provision a production PKCS12 keystore and export the required
+#      environment variables (shell environment or a git-ignored .env file).
+#   3. docker compose config   (validate + see the resolved configuration)
+#      docker compose up -d
+#
+# Full rationale, benchmarking plan and tuning procedure:
+# atm-gateway/docs/deployment.md
+#
+# PROVISIONAL VALUES: the memory/CPU numbers below are unvalidated starting
+# points and MUST be re-sized after load testing (see deployment.md §6).
+# =============================================================================
+
+name: atm-gateway
+
+services:
+  atm-gateway:
+    # Existing runtime image (built by atm-gateway/Dockerfile). No build
+    # section here on purpose — image construction stays in the Dockerfiles.
+    image: atm-gateway:25
+
+    # Fixed container name so the documented operational commands
+    # (`docker stats atm-gateway`, `docker inspect atm-gateway`) work as-is.
+    # A fixed name also pins this deployment to a single replica; scale-out
+    # (orchestrator-managed) is intentionally out of scope for this reference.
+    container_name: atm-gateway
+
+    # Restart policy: survive daemon restarts and crashes; a manually stopped
+    # container stays stopped (unless-stopped) so operators are not fighting
+    # an auto-restart during maintenance.
+    restart: unless-stopped
+
+    # --- SIGTERM handling -------------------------------------------------
+    # The image uses an exec-form ENTRYPOINT (["java", "-jar", "application.jar"]),
+    # so the JVM is PID 1 and receives SIGTERM directly, triggering Spring
+    # Boot's graceful shutdown (server.shutdown: graceful, 65 s drain cap per
+    # spring.lifecycle.timeout-per-shutdown-phase). stop_signal is the default;
+    # it is stated explicitly to document the intent.
+    stop_signal: SIGTERM
+
+    # Grace period: 65 s Spring drain + 10 s margin for JVM shutdown hooks
+    # (metrics flush, connection close). Docker sends SIGKILL only after this.
+    stop_grace_period: 75s
+
+    ports:
+      # Host-side publish port is configurable; the container ALWAYS listens on
+      # 8443 (the image default — ATM_HTTPS_PORT is deliberately not set inside
+      # the container, so host and container ports cannot drift apart).
+      # Actuator (/actuator/health, /actuator/metrics) is intentionally NOT
+      # published as an additional port — it is reachable only from inside the
+      # container network (health probe below, or a reverse proxy on demand).
+      - "${ATM_HTTPS_PORT:-8443}:8443"
+
+    environment:
+      # --- JVM configuration ----------------------------------------------
+      # Picked up by the JVM because the ENTRYPOINT is exec form (PID 1).
+      # MaxRAMPercentage=50.0 sizes the heap to ~1 GiB inside the 2 GiB
+      # container limit, leaving ~1 GiB for metaspace, code cache, thread
+      # stacks, direct buffers, GC structures and glibc/musl overhead.
+      # ExitOnOutOfMemoryError makes an OOM fail the process fast so the
+      # restart policy replaces it instead of limping on a corrupted heap.
+      # No fixed -Xms/-Xmx: let the percentage adapt to the container limit
+      # (re-tuning then only changes one number in two places).
+      JAVA_TOOL_OPTIONS: >-
+        -XX:MaxRAMPercentage=50.0
+        -XX:+ExitOnOutOfMemoryError
+
+      # --- TLS configuration ------------------------------------------------
+      # Production keystore is mounted read-only below and referenced as a
+      # file: location. The password is REQUIRED (no default, never embedded
+      # here — provide it via shell environment or a git-ignored .env file).
+      ATM_SSL_KEY_STORE: file:/run/secrets/tls/keystore.p12
+      ATM_SSL_KEY_STORE_TYPE: PKCS12
+      ATM_SSL_KEY_ALIAS: ${ATM_SSL_KEY_ALIAS:-atm-gateway}
+      ATM_SSL_KEY_STORE_PASSWORD: ${ATM_SSL_KEY_STORE_PASSWORD:?ATM_SSL_KEY_STORE_PASSWORD is required - provide the keystore password via shell environment or .env (never commit it)}
+      # Leave 'none' until the per-terminal mTLS PKI rollout (see docs/security.md).
+      ATM_SSL_CLIENT_AUTH: ${ATM_SSL_CLIENT_AUTH:-none}
+
+      # --- Upstream service addresses (REQUIRED) -----------------------------
+      # All origin-only URLs (scheme://host:port); paths live in route.yml.
+      # Required with :? so a production deploy fails fast instead of silently
+      # falling back to the development defaults baked into application.yml.
+      ATM_SIP_BASE_URL: ${ATM_SIP_BASE_URL:?ATM_SIP_BASE_URL is required (SIP ISO 8583 + NAJI + Paya upstream, e.g. http://host:30158)}
+      ATM_PORTAL_BASE_URL: ${ATM_PORTAL_BASE_URL:?ATM_PORTAL_BASE_URL is required (legacy Backbase Portal upstream, e.g. http://host:8080)}
+      ATM_PROFILER_BASE_URL: ${ATM_PROFILER_BASE_URL:?ATM_PROFILER_BASE_URL is required (terminal fleet profiler upstream)}
+      ATM_CUSTOMER_BASE_URL: ${ATM_CUSTOMER_BASE_URL:?ATM_CUSTOMER_BASE_URL is required (customer profile/score upstream)}
+      ATM_RAHSAM_BASE_URL: ${ATM_RAHSAM_BASE_URL:?ATM_RAHSAM_BASE_URL is required (Rahsam notification worker upstream)}
+      ATM_RAHSAM_COMMAND_BASE_URL: ${ATM_RAHSAM_COMMAND_BASE_URL:?ATM_RAHSAM_COMMAND_BASE_URL is required (Rahsam command/file worker upstream)}
+      ATM_UPDATE_BASE_URL: ${ATM_UPDATE_BASE_URL:?ATM_UPDATE_BASE_URL is required (software update/file server upstream)}
+      ATM_MONITORING_GRPC_BASE_URL: ${ATM_MONITORING_GRPC_BASE_URL:?ATM_MONITORING_GRPC_BASE_URL is required (monitoring gRPC backend upstream)}
+      # Optional upstream overrides (ATM_HEALTH_BASE_URL, ATM_PORTAL_REST_BASE_URL,
+      # ATM_RAHSAM_LEGACY_BASE_URL, ATM_UI_BASE_URL) are deliberately NOT listed:
+      # passing an empty value would override the application's built-in fallback
+      # chain with an empty string. Add them to this block only when actually set
+      # (see deployment.md §"Upstream configuration").
+
+      # --- Outbound connection pool ------------------------------------------
+      # Matches the application default (4000 fixed pool). Exposed here so it is
+      # visible and tunable without editing application.yml. Raise only after
+      # load testing; each pooled connection costs native memory + a file
+      # descriptor (covered by the nofile limit below).
+      ATM_POOL_MAX_CONNECTIONS: ${ATM_POOL_MAX_CONNECTIONS:-4000}
+
+      # --- Archive relay (optional feature; safe empty pass-through) ----------
+      # App defaults are mode=ftps and empty credentials, so empty pass-through
+      # is behavior-preserving. Inject real credentials via .env — never commit.
+      ATM_ARCHIVE_MODE: ${ATM_ARCHIVE_MODE:-ftps}
+      ATM_ARCHIVE_FTPS_USER: ${ATM_ARCHIVE_FTPS_USER:-}
+      ATM_ARCHIVE_FTPS_PASSWORD: ${ATM_ARCHIVE_FTPS_PASSWORD:-}
+
+    volumes:
+      # TLS secret provisioning: host keystore file mounted read-only at a
+      # fixed path. :ro mount of a single file — the container root filesystem
+      # remains writable as in the image (no read-only-rootfs change).
+      # The file MUST exist before `docker compose up` (Docker would otherwise
+      # create a directory at the mount point and TLS startup would fail).
+      - "${ATM_SSL_KEYSTORE_FILE:?ATM_SSL_KEYSTORE_FILE is required (absolute path to the production PKCS12 keystore file)}:/run/secrets/tls/keystore.p12:ro"
+
+    # --- File descriptor limits ----------------------------------------------
+    # 65536 open files: outbound pool (4000) + inbound terminal connections +
+    # ephemeral ports for upstream connections + keystore/SBOM/log handles.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+    # --- Resource allocation (PROVISIONAL - re-size after load testing) ------
+    # 2 GiB limit / 1 GiB reservation / 2 CPUs / 50% heap are starting points,
+    # not benchmark-validated production values (deployment.md §6). docker
+    # compose (v2) honors deploy.resources limits and reservations without
+    # Swarm: memory -> --memory, cpus -> --cpus, reservation -> --memory-reservation.
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 2g
+        reservations:
+          memory: 1g
+
+    # --- Health check ---------------------------------------------------------
+    # Intentionally NO healthcheck: block here. The runtime image already
+    # declares a verified Docker HEALTHCHECK (busybox wget --spider against
+    # https://localhost:8443/actuator/health), and Compose inherits image
+    # health checks automatically — `docker compose ps` / `docker inspect`
+    # report healthy/unhealthy. Keeping the single source of truth in the
+    # image avoids drift between the two definitions. (See deployment.md §"Health checks".)
+
+    networks:
+      - atm-net
+
+networks:
+  # Upstream services are external hosts (not Compose services); this bridge
+  # network isolates the gateway and gives a stable attachment point for
+  # future sidecars (log shippers, metrics collectors) without touching the
+  # image or application configuration.
+  atm-net:
+    driver: bridge

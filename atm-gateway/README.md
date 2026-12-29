@@ -52,6 +52,7 @@ The repository is a two-module Maven reactor:
 | [Configuration](docs/configuration.md) | Verified property reference and environment overrides |
 | [Security](docs/security.md) | Implemented transport behaviour and outstanding security requirements |
 | [Implementation Status](docs/implementation-status.md) | Implemented vs. planned vs. unresolved |
+| [Deployment](docs/deployment.md) | Docker Compose deployment reference (resources, JVM/TLS/upstream config, graceful shutdown, benchmarking plan) |
 
 ## Technology stack
 
@@ -375,6 +376,18 @@ docker run -d --name atm-gateway -p 8443:8443 \
 > `ATM_SSL_KEY_STORE`/`ATM_SSL_KEY_STORE_PASSWORD` with production TLS material mounted at
 > runtime. No credentials or secrets are baked into the image. See
 > [Configuration → HTTPS test keystore](docs/configuration.md#https-test-keystore-developmenttesting-only).
+
+### Docker Compose deployment reference
+
+For deployments, the root-level [`compose.yaml`](../compose.yaml) is a DevOps reference
+that runs this same `atm-gateway:25` image with production-shaped configuration: resource
+limits (2 GiB memory / 2 CPUs — **provisional**, pending load testing), JVM options
+(`-XX:MaxRAMPercentage=50.0 -XX:+ExitOnOutOfMemoryError`), required-variable checks for
+upstream addresses and the TLS keystore password, read-only keystore mounting, 65536 file
+descriptors, and a 75 s SIGTERM grace period around the 65 s Spring drain. It changes
+nothing in the image or application configuration. See
+[Deployment](docs/deployment.md) for the full rationale, environment-variable reference,
+monitoring recommendations, and the benchmarking plan.
 
 ## Test
 
