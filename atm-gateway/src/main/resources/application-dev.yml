@@ -1,0 +1,19 @@
+spring:
+  config:
+    activate:
+      on-profile: dev
+    import: classpath:route.yml
+  application:
+    name: atm-gateway
+
+server:
+  port: ${ATM_DEV_PORT:8080}
+  http2:
+    enabled: true
+  ssl:
+    enabled: ${ATM_DEV_HTTPS_ENABLED:false}
+    enabled-protocols:
+      - TLSv1.2
+      - TLSv1.3
+
+

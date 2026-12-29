@@ -1,0 +1,559 @@
+# Static ATM / Kiosk terminal routes for Spring Cloud Gateway (WebFlux).
+#
+# CRITICAL RULES:
+# 1. ZERO retry filters on financial/fee/NAJI routes (2200 debits must never be replayed by proxy).
+# 2. NEVER mutate raw isoMsg hex bytes on /webatm/post-service (breaks hardware EPP MAC -> SIP 9116).
+# 3. NEVER call HttpStatus.valueOf(code) in custom filters — Rahsam returns non-standard HTTP 210, 435, 436, 437;
+#    always use HttpStatusCode.valueOf(code) to preserve exact status codes!
+# 4. Every route timeout is strictly below the corresponding .NET terminal CTS timeout.
+
+spring:
+  cloud:
+    gateway:
+      server:
+        webflux:
+          routes:
+            # ==================================================================
+            # Domain 1: SIP Binary ISO 8583 & Legacy Portal Modes
+            # ==================================================================
+            - id: atm-sip-iso8583
+              uri: ${atm.upstreams.sip-base-url}
+              predicates:
+                - Path=/webatm/post-service
+                - Method=POST
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 55000 # .NET terminal timeout = 65s
+
+            - id: atm-legacy-iso-mode
+              uri: ${atm.upstreams.portal-base-url}
+              predicates:
+                - Path=/portalserver/services/rest/atm
+                - Method=POST
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 55000
+
+            - id: atm-legacy-json-mode
+              uri: ${atm.upstreams.portal-base-url}
+              predicates:
+                - Path=/portalserver/services/rest/atm/txn
+                - Method=POST
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 55000
+
+            # ==================================================================
+            # Domain 2: Portal Value-Added REST (NAJI, Paya, Health QR)
+            # NOTE: NAJI & Paya live on SIP pod (:30158); Health QR lives on btm-services (:30558).
+            # ==================================================================
+            - id: atm-naji-inquiries
+              uri: ${atm.upstreams.sip-base-url}
+              predicates:
+                - Path=/webatm/naji/plates,/webatm/naji/vehicleviolation-list,/webatm/naji/vehicleviolation-aggregation,/webatm/naji/vehicle-document-status,/webatm/naji/driving_licence-status,/webatm/naji/negative-license-score,/webatm/naji/passport-status,/webatm/naji/countryleaving-forbidden-status,/webatm/naji/vehicleviolation-photo
+                - Method=POST
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 35000 # .NET timeout = 40s (failure auto-reverses 360000/240 fee!)
+
+            - id: atm-paya-register-phone
+              uri: ${atm.upstreams.sip-base-url}
+              predicates:
+                - Path=/webatm/register-phonenumber
+                - Method=POST
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 15000
+
+            - id: atm-health-get-barcode
+              uri: ${atm.upstreams.health-base-url}
+              predicates:
+                - Path=/health/v1/getBarcode
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 8000
+
+            - id: atm-health-get-barcode-legacy
+              uri: ${atm.upstreams.health-base-url}
+              predicates:
+                - Path=/portalserver/services/rest/health/v1/getBarcode
+                - Method=POST
+              filters:
+                - SetPath=/health/v1/getBarcode
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 8000
+
+            - id: atm-health-get-barcode-info
+              uri: ${atm.upstreams.health-base-url}
+              predicates:
+                - Path=/health/v1/getBarcodeInfo
+                - Method=POST
+              metadata:
+                connect-timeout: 1000
+                response-timeout: 2000 # .NET tight timeout = 2500ms; body is text/plain!
+
+            - id: atm-health-get-barcode-info-legacy
+              uri: ${atm.upstreams.health-base-url}
+              predicates:
+                - Path=/portalserver/services/rest/health/v1/getBarcodeInfo
+                - Method=POST
+              filters:
+                - SetPath=/health/v1/getBarcodeInfo
+              metadata:
+                connect-timeout: 1000
+                response-timeout: 2000
+
+            # ==================================================================
+            # Domain 3A: Terminal Fleet Profiler & ScreenSavers
+            # ==================================================================
+            - id: atm-profiler-config
+              uri: ${atm.upstreams.profiler-base-url}
+              predicates:
+                - Path=/api/config
+                - Method=GET,POST
+              metadata:
+                connect-timeout: 2000
+                response-timeout: 8000 # .NET timeout = 10s
+
+            - id: atm-profiler-legacy-config
+              uri: ${atm.upstreams.profiler-base-url}
+              predicates:
+                - Path=/portalserver/services/rest/atm/config
+                - Method=GET,POST
+              filters:
+                - SetPath=/api/config
+              metadata:
+                connect-timeout: 2000
+                response-timeout: 8000
+
+            # LegacyProfilerApiProvider strips /config from .../api/config -> calls /api/getScreenSavers
+            - id: atm-profiler-screensavers
+              uri: ${atm.upstreams.profiler-base-url}
+              predicates:
+                - Path=/api/getScreenSavers
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 3500 # .NET timeout = 4s
+
+            - id: atm-profiler-screensavers-aliases
+              uri: ${atm.upstreams.profiler-base-url}
+              predicates:
+                - Path=/getScreenSavers,/atm/getScreenSavers,/portalserver/services/rest/atm/getScreenSavers
+                - Method=POST
+              filters:
+                - SetPath=/api/getScreenSavers
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 3500
+
+            - id: atm-profiler-screensaver-image
+              uri: ${atm.upstreams.profiler-base-url}
+              predicates:
+                - Path=/api/getScreenSaverImageBase64
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 3500 # .NET timeout = 4s
+
+            - id: atm-profiler-screensaver-image-aliases
+              uri: ${atm.upstreams.profiler-base-url}
+              predicates:
+                - Path=/getScreenSaverImageBase64,/atm/getScreenSaverImageBase64,/portalserver/services/rest/atm/getScreenSaverImageBase64
+                - Method=POST
+              filters:
+                - SetPath=/api/getScreenSaverImageBase64
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 3500
+
+            # Modern Fleet Profile API (preserves raw bytes verbatim for X-Profile-Signature HMAC)
+            - id: atm-modern-terminal-profile
+              uri: ${atm.upstreams.profiler-base-url}
+              predicates:
+                - Path=/api/v1/terminals/*/profile
+                - Method=GET
+              metadata:
+                connect-timeout: 2000
+                response-timeout: 8000
+
+            # ==================================================================
+            # Domain 3B: Customer Profile, Scoring, Defaults & Address Book
+            # ==================================================================
+            - id: atm-customer-profile-lookup-modern
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/api/v1/customers/profile/lookup
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000 # .NET timeout = 5s
+
+            - id: atm-customer-profile-lookup-legacy
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/portalserver/services/rest/atm/profileDetails,/atm/profileDetails
+                - Method=POST
+              filters:
+                - SetPath=/api/customer/atmProfile
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-customer-profile-lookup-direct
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/api/customer/atmProfile
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-customer-score-modern
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/api/v1/customers/score
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-customer-score-legacy
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/portalserver/services/rest/atm/customer/calculateScoreByNationalCode,/atm/customer/calculateScoreByNationalCode
+                - Method=POST
+              filters:
+                - SetPath=/api/customer/calculateScore
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-customer-score-direct
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/api/customer/calculateScore
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-customer-defaults-modern
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/api/v1/customers/defaults
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-customer-defaults-legacy
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/portalserver/services/rest/atm/customer/updateProfileDefaultAmount,/atm/customer/updateProfileDefaultAmount
+                - Method=POST
+              filters:
+                - SetPath=/api/customer/updateProfileDefaultAmount
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-customer-defaults-direct
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/api/customer/updateProfileDefaultAmount
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-address-book-query-modern
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/api/v1/customers/address-book/query
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-address-book-load-legacy
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/portalserver/services/rest/atm/address-book/load,/atm/address-book/load
+                - Method=POST
+              filters:
+                - SetPath=/api/address-book/load
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-address-book-load-direct
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/api/address-book/load
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-address-book-save-modern
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/api/v1/customers/address-book
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-address-book-save-legacy
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/portalserver/services/rest/atm/address-book/update,/atm/address-book/update
+                - Method=POST
+              filters:
+                - SetPath=/api/address-book/update
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            - id: atm-address-book-save-direct
+              uri: ${atm.upstreams.customer-base-url}
+              predicates:
+                - Path=/api/address-book/update
+                - Method=POST
+              metadata:
+                connect-timeout: 1500
+                response-timeout: 4000
+
+            # ==================================================================
+            # Domain 4: Rahsam TMS (REST v1 + Legacy ISO-over-HTTP)
+            # ==================================================================
+            - id: atm-rahsam-notification
+              uri: ${atm.upstreams.rahsam-worker-base-url}
+              predicates:
+                - Path=/rahsam-api/worker/v1/notification
+                - Method=POST
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 20000 # .NET timeout = 25s; MUST preserve HTTP 210 & responseDateTime!
+
+            - id: atm-rahsam-command-request
+              uri: ${atm.upstreams.rahsam-command-base-url}
+              predicates:
+                - Path=/rahsam-api/command-worker/v1/command/request,/rahsam-api/v1/command/request
+                - Method=POST
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 20000
+
+            - id: atm-rahsam-command-request-short
+              uri: ${atm.upstreams.rahsam-command-base-url}
+              predicates:
+                - Path=/v1/command/request
+                - Method=POST
+              filters:
+                - PrefixPath=/rahsam-api
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 20000
+
+            - id: atm-rahsam-command-result
+              uri: ${atm.upstreams.rahsam-command-base-url}
+              predicates:
+                - Path=/rahsam-api/command-worker/v1/command/result,/rahsam-api/v1/command/result
+                - Method=POST
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 20000
+
+            - id: atm-rahsam-command-result-short
+              uri: ${atm.upstreams.rahsam-command-base-url}
+              predicates:
+                - Path=/v1/command/result
+                - Method=POST
+              filters:
+                - PrefixPath=/rahsam-api
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 20000
+
+            # FIXED: File uploads (up to 100 MB multipart) route to command-worker (:32503), NOT notification worker (:32300)!
+            - id: atm-rahsam-file-upload
+              uri: ${atm.upstreams.rahsam-command-base-url}
+              predicates:
+                - Path=/rahsam-api/command-worker/v1/files/upload,/rahsam-api/v1/files/upload
+                - Method=POST
+              metadata:
+                connect-timeout: 5000
+                response-timeout: 110000 # .NET upload timeout = 120s
+
+            - id: atm-rahsam-file-upload-short
+              uri: ${atm.upstreams.rahsam-command-base-url}
+              predicates:
+                - Path=/v1/files/upload
+                - Method=POST
+              filters:
+                - PrefixPath=/rahsam-api
+              metadata:
+                connect-timeout: 5000
+                response-timeout: 110000
+
+            - id: atm-rahsam-worker-health
+              uri: ${atm.upstreams.rahsam-worker-base-url}
+              predicates:
+                - Path=/rahsam-api/actuator/health
+                - Method=GET
+              metadata:
+                connect-timeout: 2000
+                response-timeout: 5000
+
+            - id: atm-rahsam-command-health
+              uri: ${atm.upstreams.rahsam-command-base-url}
+              predicates:
+                - Path=/rahsam-api/command-worker/actuator/health
+                - Method=GET
+              filters:
+                - SetPath=/rahsam-api/actuator/health
+              metadata:
+                connect-timeout: 2000
+                response-timeout: 5000
+
+            # Legacy Rahsam ISO-over-HTTP (:32306)
+            - id: atm-rahsam-legacy-notification
+              uri: ${atm.upstreams.rahsam-legacy-base-url}
+              predicates:
+                - Path=/worker/inbound/controller/catchNotification
+                - Method=POST
+              metadata:
+                connect-timeout: 2000
+                response-timeout: 12000 # .NET legacy timeout = 15s
+
+            - id: atm-rahsam-legacy-command
+              uri: ${atm.upstreams.rahsam-legacy-base-url}
+              predicates:
+                - Path=/worker/inbound/controller/commandRequest
+                - Method=POST
+              metadata:
+                connect-timeout: 2000
+                response-timeout: 12000
+
+            # ==================================================================
+            # Domain 5: Software Updates, ScreenSavers & Config Pull
+            # ==================================================================
+            - id: atm-update-manifest
+              uri: ${atm.upstreams.update-base-url}
+              order: 0
+              predicates:
+                - Path=/updates/manifest.json
+                - Method=GET
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 12000 # .NET manifest timeout = 15s
+
+            - id: atm-update-files
+              uri: ${atm.upstreams.update-base-url}
+              order: 10
+              predicates:
+                - Path=/updates/**
+                - Method=GET
+              metadata:
+                connect-timeout: 5000
+                response-timeout: 170000 # .NET 250 MB ZIP download timeout = 180s
+
+            - id: atm-command-update-download
+              uri: ${atm.upstreams.update-base-url}
+              predicates:
+                - Path=/proxy/updates/**
+                - Method=GET
+              filters:
+                - RewritePath=/proxy/updates/(?<remaining>.*), /updates/$\{remaining}
+              metadata:
+                connect-timeout: 5000
+                response-timeout: 170000
+
+            - id: atm-command-screensaver-assets
+              uri: ${atm.upstreams.update-base-url}
+              predicates:
+                - Path=/proxy/assets/**
+                - Method=GET
+              filters:
+                - RewritePath=/proxy/assets/(?<remaining>.*), /assets/$\{remaining}
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 12000 # .NET slide timeout = 15s
+
+            - id: atm-command-remote-config
+              uri: ${atm.upstreams.update-base-url}
+              predicates:
+                - Path=/proxy/config/**
+                - Method=GET
+              filters:
+                - RewritePath=/proxy/config/(?<remaining>.*), /config/$\{remaining}
+              metadata:
+                connect-timeout: 3000
+                response-timeout: 12000
+
+            # ==================================================================
+            # Domain 6: Archival Upload Relay (POST /api/v1/files/archive)
+            # NOT a raw Gateway route because Spring Cloud Gateway does not support ftps:// URIs.
+            # Implement as a WebFlux @RestController streaming multipart to atm.archive.ftps (or MinIO).
+            # ==================================================================
+
+            # ==================================================================
+            # Domain 7: Monitoring & Remote Support gRPC (protos/monitoring.proto)
+            # Exact protobuf package/service paths:
+            #   /monitoring.v1.DeviceTunnelService/ConnectTunnel
+            #   /monitoring.v1.DeviceTunnelService/ManagementTunnel
+            #   /monitoring.v1.DeviceTunnelService/StreamDeviceDesktop
+            # Requires mTLS/auth filter before enabling ManagementTunnel (VNC/RDP) & StreamDeviceDesktop!
+            # ==================================================================
+            - id: atm-monitoring-grpc
+              uri: ${atm.upstreams.monitoring-grpc-base-url}
+              predicates:
+                - Path=/monitoring.v1.DeviceTunnelService/ConnectTunnel,/monitoring.v1.DeviceTunnelService/ManagementTunnel,/monitoring.v1.DeviceTunnelService/StreamDeviceDesktop
+                - Method=POST
+                - Header=Content-Type, application/grpc.*
+              metadata:
+                connect-timeout: 5000
+                # -1 disables response timeout for long-lived bidirectional HTTP/2 streams
+                response-timeout: -1
+
+---
+# ==============================================================================
+# Domain 8: Optional Remote WebView2 UI (Activate with SPRING_PROFILES_ACTIVE=remote-ui)
+# Kept in a separate profile so empty ATM_UI_BASE_URL in production never crashes Gateway boot.
+# ==============================================================================
+spring:
+  config:
+    activate:
+      on-profile: remote-ui
+  cloud:
+    gateway:
+      server:
+        webflux:
+          routes:
+            - id: atm-remote-webview-ui-root-redirect
+              uri: ${atm.upstreams.ui-base-url}
+              order: 0
+              predicates:
+                - Path=/ui
+                - Method=GET,HEAD
+              filters:
+                - SetPath=/
+              metadata:
+                connect-timeout: 2000
+                response-timeout: 10000
+
+            - id: atm-remote-webview-ui
+              uri: ${atm.upstreams.ui-base-url}
+              order: 10
+              predicates:
+                - Path=/ui/**
+                - Method=GET,HEAD
+              filters:
+                - StripPrefix=1
+              metadata:
+                connect-timeout: 2000
+                response-timeout: 10000

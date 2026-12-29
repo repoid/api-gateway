@@ -1,8 +1,131 @@
-server:
-  http2:
-    enabled: true
-
+# Production Spring Boot 3.x / Spring Cloud Gateway (WebFlux) configuration for ATM Unified Proxy.
+# Keep all upstream URIs origin-only (scheme://host:port) — Spring Cloud Gateway discards path segments in `uri:`.
 
 spring:
   application:
     name: atm-gateway
+  config:
+    import: classpath:route.yml
+  lifecycle:
+    # Drain in-flight 2200 cash withdrawals (max 55s upstream + margin) before pod SIGTERM
+    timeout-per-shutdown-phase: 65s
+  codec:
+    # Supports Profiler 4-8 MB JSON when inspected in filters; 100 MB/250 MB routes stay purely streamed
+    max-in-memory-size: 8MB
+
+  cloud:
+    gateway:
+      server:
+        webflux:
+          httpclient:
+            connect-timeout: 3000
+            response-timeout: 55s
+            # PCI-DSS MANDATORY: NEVER set wiretap=true in prod (would dump raw isoMsg hex with clear PAN/Track2/PIN)
+            wiretap: false
+            pool:
+              type: fixed
+              max-connections: ${ATM_POOL_MAX_CONNECTIONS:4000}
+              acquire-timeout: 5000
+              max-idle-time: 30s
+              max-life-time: 5m
+              eviction-interval: 30s
+
+server:
+  port: ${ATM_HTTPS_PORT:8443}
+  shutdown: graceful
+  http2:
+    # Required for Monitoring gRPC (h2); Win7 .NET 4.6.1 negotiates HTTP/1.1 cleanly over TLS 1.2 ALPN
+    enabled: true
+  compression:
+    # Disabled globally so signed raw wire bytes (X-Profile-Signature HMAC & Update ZIPs) are never mutated
+    enabled: false
+  netty:
+    idle-timeout: 185s
+    max-initial-line-length: 8KB
+    max-header-size: 16KB
+  ssl:
+    enabled: ${ATM_HTTPS_ENABLED:true}
+    key-store: ${ATM_SSL_KEY_STORE:classpath:keystore.p12}
+    key-store-password: ${ATM_SSL_KEY_STORE_PASSWORD:changeit}
+    key-store-type: ${ATM_SSL_KEY_STORE_TYPE:PKCS12}
+    key-alias: ${ATM_SSL_KEY_ALIAS:atm-gateway}
+    # Switch client-auth to 'need' and provide trust-store once per-terminal mTLS PKI is rolled out
+    client-auth: ${ATM_SSL_CLIENT_AUTH:none}
+    trust-store: ${ATM_SSL_TRUST_STORE:}
+    trust-store-password: ${ATM_SSL_TRUST_STORE_PASSWORD:}
+    trust-store-type: ${ATM_SSL_TRUST_STORE_TYPE:PKCS12}
+    protocol: TLS
+    enabled-protocols:
+      - TLSv1.2
+      - TLSv1.3
+    # Windows 7 .NET 4.6.1 Schannel-compatible TLS 1.2 ciphers (plus TLS 1.3 for modern clients)
+    ciphers:
+      - TLS_AES_256_GCM_SHA384
+      - TLS_AES_128_GCM_SHA256
+      - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+      - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+      - TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384
+      - TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256
+
+# Upstream service origins (all origin-only: http(s)://host:port)
+# Supports both corrected env var names and legacy/fallback env var names.
+atm:
+  upstreams:
+    # SIP binary ISO 8583 (/webatm/post-service) + NAJI REST (/webatm/naji/*) + Paya (/webatm/register-phonenumber)
+    sip-base-url: ${ATM_SIP_BASE_URL:http://10.0.16.136:30158}
+    # Legacy Backbase Portal (/portalserver/services/rest/atm & /txn)
+    portal-base-url: ${ATM_PORTAL_BASE_URL:http://10.0.16.136:8080}
+    # BTM Services Health QR (/health/v1/getBarcode & /getBarcodeInfo)
+    health-base-url: ${ATM_HEALTH_BASE_URL:${ATM_PORTAL_REST_BASE_URL:http://10.0.16.136:30558}}
+    # Terminal Fleet Profiler (/api/config, /api/getScreenSavers, /api/getScreenSaverImageBase64, /api/v1/terminals/*/profile)
+    profiler-base-url: ${ATM_PROFILER_BASE_URL:http://10.0.16.136:30558}
+    # Customer Profile, Score, Defaults & Address Book
+    customer-base-url: ${ATM_CUSTOMER_BASE_URL:http://10.0.16.136:30558}
+    # Rahsam v1 Notification Worker (:32300) — origin only, /rahsam-api is in route Path
+    rahsam-worker-base-url: ${ATM_RAHSAM_BASE_URL:${ATM_RAHASAM_BASE_URL:http://10.0.16.136:32300}}
+    # Rahsam v1 Command & 100 MB File Upload Worker (:32503) — origin only
+    rahsam-command-base-url: ${ATM_RAHSAM_COMMAND_BASE_URL:http://10.0.16.136:32503}
+    # Legacy Rahsam ISO-over-HTTP (:32306) — only if legacy ISO mode is used
+    rahsam-legacy-base-url: ${ATM_RAHSAM_LEGACY_BASE_URL:http://10.0.16.136:32306}
+    # Internal Software Update / ScreenSaver / Config File Server (Nginx / MinIO / IIS)
+    update-base-url: ${ATM_UPDATE_BASE_URL:https://updates.bank.local}
+    # Internal Monitoring gRPC Backend (monitoring.v1.DeviceTunnelService)
+    monitoring-grpc-base-url: ${ATM_MONITORING_GRPC_BASE_URL:http://192.168.31.59:8000}
+    # Optional Remote WebView2 UI (only mounted when Spring profile 'remote-ui' is active)
+    ui-base-url: ${ATM_UI_BASE_URL:http://127.0.0.1:1}
+
+  # Domain 6: Archival Upload Relay controller config (POST /api/v1/files/archive -> FTPS or MinIO)
+  # Handled in a WebFlux @RestController (Spring Cloud Gateway Netty router does not support ftps:// URIs).
+  archive:
+    mode: ${ATM_ARCHIVE_MODE:ftps} # ftps | ftp | minio
+    max-file-size-mb: ${ATM_ARCHIVE_MAX_FILE_MB:100}
+    ftps:
+      host: ${ATM_ARCHIVE_FTPS_HOST:89.235.64.46}   # Prod bank FTP: 172.29.8.48
+      port: ${ATM_ARCHIVE_FTPS_PORT:990}            # Prod bank FTP: 21
+      explicit-tls: ${ATM_ARCHIVE_FTPS_TLS:true}    # false for plain FTP on port 21
+      username: ${ATM_ARCHIVE_FTPS_USER:}           # Inject via Vault / K8s Secret
+      password: ${ATM_ARCHIVE_FTPS_PASSWORD:}       # Inject via Vault / K8s Secret
+      connect-timeout-ms: 5000
+      data-timeout-ms: 30000
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: when_authorized
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  level:
+    root: INFO
+    # PCI-DSS: keep Netty & Gateway at INFO in production so request/response bodies are never logged
+    org.springframework.cloud.gateway: INFO
+    reactor.netty.http.client: INFO
+    reactor.netty.http.server: INFO
