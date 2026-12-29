@@ -156,9 +156,11 @@ major version but byte-identical Amazon Corretto 25 Alpine builds:
    artifacts (`cor-gateway/target/cor-gateway-1.0.0.jar`,
    `atm-gateway/target/atm-gateway-1.0.0.jar`) live inside the image.
 2. **ATM runtime image** — [`Dockerfile`](Dockerfile), tagged `atm-gateway:25`. It consumes
-   the already-built JAR from the build image via `ARG BUILD_IMAGE=api-gateway-build:25` and
-   adds nothing else: no Maven, no sources, no compilation. It runs as the non-root user
-   `appuser` (uid/gid 10001), exposes `8443`, and sets `SPRING_AOT_ENABLED=true`.
+   the already-built JAR from the build image via `ARG BUILD_IMAGE=api-gateway-build:25`,
+   extracts it with Spring Boot's official **tools jarmode** into four separate Docker
+   layers, and adds nothing else: no Maven, no sources, no compilation, and no original fat
+   JAR. It runs as the non-root user `appuser` (uid/gid 10001), exposes `8443`, and sets
+   `SPRING_AOT_ENABLED=true`.
 
 ### Image build sequence
 
@@ -190,17 +192,52 @@ POMs are copied before sources, so a source-only change reuses the cached depend
   used; Maven is installed into the Corretto image itself.
 - **Reproducibility** — the Maven version is pinned and its download is checksum-verified
   inside the Dockerfile.
-- **Runtime hygiene** — the runtime image contains only the executable JAR; it never runs
-  Maven or compiles anything.
+- **Runtime hygiene** — the runtime image contains only the extracted application layers;
+  it never runs Maven, compiles anything, or ships the original fat JAR.
+
+### Layered image strategy (Spring Boot tools jarmode)
+
+The runtime image follows the official Spring Boot layered-Dockerfile layout
+([Spring Boot reference → Container Images → Dockerfiles](https://docs.spring.io/spring-boot/reference/packaging/container-images/dockerfiles.html)).
+An intermediate **extraction stage** renames the built executable JAR to `application.jar`
+and runs:
+
+```bash
+java -Djarmode=tools -jar application.jar extract --layers --destination extracted
+```
+
+This produces the four layers declared in the JAR's `BOOT-INF/layers.idx`:
+
+| Layer | Contents | Change frequency |
+|---|---|---|
+| `dependencies` | 92 third-party jars (`lib/*.jar`) | only on dependency updates |
+| `spring-boot-loader` | loader layer (kept for the official four-layer layout) | rare |
+| `snapshot-dependencies` | SNAPSHOT jars (empty for releases) | rare |
+| `application` | thin `application.jar` (346 KB) + `lib/cor-gateway-1.0.0.jar` | every build |
+
+Each layer is copied with its own `COPY --from=extract` step, so every `COPY` becomes a
+separate Docker layer. Docker (and any registry) then reuses the unchanged dependency
+layers across image builds and pushes — only the small `application` layer is new after a
+code change. The thin `application.jar` references the extracted jars through its manifest
+`Class-Path: lib/*.jar`; the `application/lib` and `dependencies/lib` directories merge at
+`/app/lib` (93 jars). The container starts the **thin** jar, not the fat JAR:
+
+```dockerfile
+ENTRYPOINT ["java", "-jar", "application.jar"]
+```
+
+The extracted layout is also AOT-cache/CDS friendly per the Spring Boot documentation; the
+existing build-time AOT processing (`SPRING_AOT_ENABLED=true`) is unchanged.
 
 ### Why `cor-gateway` has no runtime image
 
 `cor-gateway` is a reusable **library** JAR (packaging `jar`, no Spring Boot application
-entry point); it is consumed as a Maven dependency of `atm-gateway` and is packaged into the
-ATM fat JAR by the reactor. It is not independently runnable, so it deliberately gets no
-standalone runtime image. When another module becomes a runnable Spring Boot application,
-add a sibling runtime Dockerfile that copies its JAR from the same `api-gateway-build:25`
-image via the same `BUILD_IMAGE` pattern — no changes to the build image are required.
+entry point); it is consumed as a Maven dependency of `atm-gateway` and is placed in the
+runtime image's `application` layer (`lib/cor-gateway-1.0.0.jar`) by the reactor. It is not
+independently runnable, so it deliberately gets no standalone runtime image. When another
+module becomes a runnable Spring Boot application, add a sibling runtime Dockerfile that
+extracts its JAR from the same `api-gateway-build:25` image via the same `BUILD_IMAGE`
+pattern — no changes to the build image are required.
 
 ### Running the ATM container
 
