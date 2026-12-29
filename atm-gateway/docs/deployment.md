@@ -2,9 +2,10 @@
 
 This document is the **DevOps deployment reference** for the ATM Gateway using the
 root-level [`compose.yaml`](../../compose.yaml). It explains resource allocation,
-JVM/container memory sizing, TLS secret provisioning, upstream configuration,
-graceful shutdown, monitoring, and the load-testing plan required to turn the
-**provisional** values in this reference into benchmark-validated production values.
+JVM/container memory sizing, outbound connection-pool capacity, TLS secret
+provisioning, upstream configuration, graceful shutdown, monitoring, and the
+load-testing plan required to turn the **provisional** values in this reference
+into benchmark-validated production values.
 
 > **Scope:** this is a deployment reference for the **existing** runtime image
 > (`atm-gateway:25`, built by [`atm-gateway/Dockerfile`](../Dockerfile)). It does
@@ -14,9 +15,10 @@ graceful shutdown, monitoring, and the load-testing plan required to turn the
 
 > **Provisional values warning:** every numeric resource value in `compose.yaml`
 > (2 GiB memory limit, 1 GiB reservation, 50 % heap, 2 CPUs, 65536 file descriptors,
-> 75 s stop grace period) is an **unvalidated starting point**. None of them is
-> benchmark-validated for production traffic. Re-size them with the load-testing plan
-> in [§ Benchmarking](#benchmarking-plan) before production sign-off.
+> 4000-connection-per-origin pool, 75 s stop grace period) is an **unvalidated
+> starting point**. None of them is benchmark-validated for production traffic.
+> Re-size them with the load-testing plan in [§ Benchmarking](#benchmarking-plan)
+> before production sign-off.
 
 ## Contents
 
@@ -24,16 +26,18 @@ graceful shutdown, monitoring, and the load-testing plan required to turn the
 2. [Required and optional environment variables](#required-and-optional-environment-variables)
 3. [JVM memory sizing](#jvm-memory-sizing)
 4. [Container memory sizing](#container-memory-sizing)
-5. [CPU and file-descriptor configuration](#cpu-and-file-descriptor-configuration)
-6. [TLS secret provisioning](#tls-secret-provisioning)
-7. [Upstream configuration](#upstream-configuration)
-8. [Graceful shutdown](#graceful-shutdown)
-9. [Health checks](#health-checks)
-10. [Streaming, large transfers, and heap](#streaming-large-transfers-and-heap)
-11. [Monitoring recommendations](#monitoring-recommendations)
-12. [Benchmarking plan](#benchmarking-plan)
-13. [Adjusting resources after load testing](#adjusting-resources-after-load-testing)
-14. [Assumptions and limitations](#assumptions-and-limitations)
+5. [Memory sizing scenarios (2, 4, 8 GiB)](#memory-sizing-scenarios-2-4-8-gib)
+6. [CPU and file-descriptor configuration](#cpu-and-file-descriptor-configuration)
+7. [TLS secret provisioning](#tls-secret-provisioning)
+8. [Upstream configuration](#upstream-configuration)
+9. [Outbound connection pools: capacity and limits](#outbound-connection-pools-capacity-and-limits)
+10. [Graceful shutdown](#graceful-shutdown)
+11. [Health checks](#health-checks)
+12. [Streaming, large transfers, and heap](#streaming-large-transfers-and-heap)
+13. [Monitoring recommendations](#monitoring-recommendations)
+14. [Benchmarking plan](#benchmarking-plan)
+15. [Adjusting resources after load testing](#adjusting-resources-after-load-testing)
+16. [Assumptions and limitations](#assumptions-and-limitations)
 
 ## Quick start
 
@@ -195,6 +199,47 @@ Rationale for the split:
 > *observed peak RSS* (heap peak + native + margin) fits with headroom, and set the
 > reservation near the *observed steady-state RSS*.
 
+## Memory sizing scenarios (2, 4, 8 GiB)
+
+`MaxRAMPercentage=50.0` scales the heap automatically with the container limit, so
+re-sizing memory is a one-knob change (`deploy.resources.limits.memory` in
+`compose.yaml`). The table below is **configuration arithmetic — not measured
+capacity**: it shows what each limit *allocates*, not what traffic each limit can
+*carry*. Validated numbers come only from § Benchmarking.
+
+| Container limit | Max heap (50 %) | Headroom for non-heap/native |
+|---|---|---|
+| **2 GiB** (current provisional) | 1 GiB | ~1 GiB |
+| **4 GiB** | 2 GiB | ~2 GiB |
+| **8 GiB** | 4 GiB | ~4 GiB |
+
+The headroom column must cover, simultaneously (see
+[§ Heap vs. native memory](#heap-vs-native-memory-vs-container-memory)):
+
+- Metaspace + JIT code cache (AOT-processed app; class metadata is modest but not zero).
+- Thread stacks (~1 MB each × Netty event-loop and worker threads).
+- GC bookkeeping and allocator arenas.
+- **Netty direct buffers** — bounded by the container limit, *not* by
+  `MaxRAMPercentage`; they scale with concurrent connections and streams
+  (§ Outbound connection pools), not with the heap percentage.
+- Page cache from file I/O (evictable; rarely the OOM cause by itself).
+
+How to read the table:
+
+- **Heap and headroom grow 1:1 with the limit.** A 4 GiB limit doubles both the heap
+  and the native headroom versus 2 GiB. The 50 % split is deliberately conservative
+  because direct/native memory is the part `MaxRAMPercentage` cannot see.
+- **Raising the limit does not reduce per-connection cost.** Each outbound connection
+  and each streamed buffer costs the same native memory at 8 GiB as at 2 GiB; a higher
+  limit only buys more room before the cgroup OOM-kill (exit 137).
+- **Move up a row only on measured evidence** — sustained RSS > 80 % of the limit,
+  any `OOMKilled: true` event, or GC pressure while native headroom stays comfortable
+  (§ Adjusting resources). When re-sizing, re-check the FD and native budgets that
+  depend on connection counts (§ CPU and file-descriptor configuration,
+  § Outbound connection pools) — pool capacity is a separate knob.
+- **Follow the reservation** to the new *observed steady-state RSS*
+  (§ Container memory sizing) after any limit change.
+
 ## CPU and file-descriptor configuration
 
 - **CPU limit: 2 CPUs** (`deploy.resources.limits.cpus: "2"` → `--cpus=2`). A hard
@@ -203,10 +248,15 @@ Rationale for the split:
   gateway throughput is often I/O-bound, and TLS handshakes + JSON profile inspection
   are the CPU hot spots to watch.
 - **File descriptors: 65536 soft/hard** (`ulimits.nofile`). Budget: the fixed outbound
-  pool (up to 4000 connections) + concurrent inbound terminal connections + ephemeral
-  ports for upstream connections + keystore/log/SBOM handles. 65536 gives ~16× the
-  pool size of headroom. Verified inside the container (`ulimit -n` → 65536). If
-  `dmesg`/logs ever show `Too many open files`, raise both values together.
+  pools — up to 4000 connections **per distinct upstream origin** (§ Outbound
+  connection pools) — plus concurrent inbound terminal connections, ephemeral ports,
+  and keystore/log/SBOM handles. The theoretical worst case with the shipped-default
+  origin count is ~36 000 outbound FDs (only if every pool saturates simultaneously —
+  the upstreams would fail long before); 65536 leaves ~1.8× that figure. Plan from
+  *observed* peak FD count (§ Adjusting resources), and recompute whenever
+  `ATM_POOL_MAX_CONNECTIONS` or the number of distinct origins changes. Verified
+  inside the container (`ulimit -n` → 65536). If `dmesg`/logs ever show
+  `Too many open files`, raise both values together.
 
 ## TLS secret provisioning
 
@@ -265,6 +315,132 @@ Rules that stay enforced by the application (unchanged here):
   If the Docker host has restricted egress, ensure the bridge network can reach every
   upstream origin (test with a temporary container on the same network, or check host
   firewall rules for the bridge subnet).
+
+How these origins translate into connection pools — per-host limits, capacity
+arithmetic, saturation behaviour, and the sizing procedure — is covered in
+[§ Outbound connection pools](#outbound-connection-pools-capacity-and-limits).
+
+## Outbound connection pools: capacity and limits
+
+How Spring Cloud Gateway 5.1.0 + Reactor Netty 1.4.0 (the versions shipped in
+`atm-gateway:25`) actually allocate outbound connections. All semantics below were
+verified against the deployed jars' bytecode, not recalled from documentation.
+
+### One provider, one pool per remote host
+
+- `HttpClientFactory` builds a **single** `ConnectionProvider` and a **single**
+  `HttpClient` shared by every route. Routes pointing at the same `scheme://host:port`
+  share one pool; routes with different origins each get their own.
+- Pools are keyed by remote address (`PooledConnectionProvider.channelPools`,
+  `maxConnectionsPerHost()`): `spring.cloud.gateway.server.webflux.httpclient.pool.max-connections: 4000`
+  is therefore **per host:port, not global**.
+- Reactor Netty supports per-host overrides (`ConnectionProvider.Builder.forRemoteHost`),
+  but Spring Cloud Gateway does not expose them — every pool gets the same 4000.
+- The library's own default (`max(8, availableProcessors) × 2` = **16** at the 2-CPU
+  limit) is overridden by the application's explicit `max-connections: 4000`. If the
+  pool block were ever removed from `application.yml`, per-host capacity would
+  silently collapse to 16.
+
+### Capacity arithmetic (configuration math, not measured capacity)
+
+```text
+Theoretical aggregate outbound connection ceiling
+    = ATM_POOL_MAX_CONNECTIONS (4000) × number of distinct upstream host:port origins
+```
+
+Counting origins with the shipped `application.yml` development defaults (example
+only — production sets real addresses via the § Required environment variables):
+
+| Upstream variable | Default origin | Notes |
+|---|---|---|
+| `sip-base-url` | `10.0.16.136:30158` | SIP ISO 8583 + NAJI + Paya routes |
+| `portal-base-url` | `10.0.16.136:8080` | Legacy Portal routes |
+| `health-base-url` | `10.0.16.136:30558` | Fallback chain via `ATM_PORTAL_REST_BASE_URL` |
+| `profiler-base-url` | `10.0.16.136:30558` | Shares the pool with health/customer |
+| `customer-base-url` | `10.0.16.136:30558` | Shares the pool with health/profiler |
+| `rahsam-worker-base-url` | `10.0.16.136:32300` | |
+| `rahsam-command-base-url` | `10.0.16.136:32503` | |
+| `rahsam-legacy-base-url` | `10.0.16.136:32306` | Optional in `compose.yaml` |
+| `update-base-url` | `updates.bank.local:443` | |
+| `monitoring-grpc-base-url` | `192.168.31.59:8000` | Development LAN address |
+| `ui-base-url` | `127.0.0.1:1` | Placeholder — set `ATM_UI_BASE_URL` if UI routes are used |
+
+11 variables → **9 distinct origins** with the shipped defaults → theoretical ceiling
+9 × 4000 = 36 000 connections. In production, count the distinct `host:port` pairs of
+your actual environment values; variables resolving to the same origin share one pool
+and one 4000 budget.
+
+> These are **arithmetic ceilings, not capacity claims**. The constraint that bites
+> first is usually the upstream server's own connection limit, or FD/native memory
+> (§ below) — not the pool number.
+
+### Saturation behaviour: unbounded pending queue + 5 s timeout
+
+- Spring Cloud Gateway explicitly sets the pending-acquire queue to **unlimited**
+  (`pendingAcquireMaxCount(-1)`; Reactor Netty treats a negative cap as unbounded —
+  its own HTTP/2 provider applies the same convention). Left unspecified, Reactor
+  Netty would default the queue to 2 × max-connections (8000 per host).
+- Consequence: when a host's 4000 connections are busy, further requests **queue
+  rather than fail immediately**, for up to `acquire-timeout` — **5000 ms** in this
+  application (Spring Cloud Gateway maps `pool.acquire-timeout` to Reactor Netty's
+  pending-acquire timeout; the library default is 45 000 ms). After 5 s the request
+  fails with a pool-acquire timeout error and is **not replayed** (zero-retry rule).
+- Observable saturation signals: **latency approaching 5 s** on affected routes, then
+  errors. Watch per-upstream p95/p99 in § Benchmarking workload 2.
+
+### HTTP/2 changes the per-connection math
+
+`server.http2.enabled: true` makes the gateway's outbound client negotiate
+`HTTP/1.1, H2` (ALPN). For upstreams that speak h2:
+
+- One connection carries **many concurrent streams** (Reactor Netty's
+  `Http2ConnectionProvider`/`Http2Pool`), so the 4000-per-host cap counts h2
+  *connections*, while effective request concurrency can be far higher.
+- The per-connection stream ceiling is the upstream's
+  `SETTINGS_MAX_CONCURRENT_STREAMS` — not controllable from gateway configuration.
+- HTTP/1.1-only upstreams keep the one-connection-per-in-flight-request model.
+
+### File-descriptor and native-memory budget
+
+- Every pooled connection holds one FD. Worst case:
+  `4000 × distinct origins + inbound terminal connections + overhead`.
+- With the shipped-default example (9 origins): ~36 000 outbound FDs worst case —
+  inside the 65536 `nofile` limit but with only ~1.8× headroom. **Recompute `nofile`
+  whenever `ATM_POOL_MAX_CONNECTIONS` or the origin count changes**
+  (§ CPU and file-descriptor configuration).
+- Each connection also costs direct-buffer/native memory (§ Heap vs. native memory) —
+  pool growth is a native-memory decision as much as an FD one.
+
+### Pool metrics (off by default)
+
+`pool.metrics` defaults to `false`, so no pool gauges are exported. Setting
+`spring.cloud.gateway.server.webflux.httpclient.pool.metrics: true` (an application
+configuration change — decide after measuring, not part of this reference) switches
+on Reactor Netty's Micrometer pool metrics: per-pool gauges for acquired, allocated,
+idle, and pending-acquire connection counts. These are the measurements the capacity
+procedure below needs to size `ATM_POOL_MAX_CONNECTIONS` from observed usage.
+
+### Capacity tuning procedure
+
+Configuration math sets the ceiling; observed usage sets the required value. Run
+against the § Benchmarking workloads, one knob at a time:
+
+1. **Measure per-origin usage** — enable `pool.metrics: true` in the load-test
+   environment; record acquired/allocated/idle/pending-acquire counts per pool during
+   workload 2 (concurrent upstream requests) and workload 6 (sustained throughput).
+2. **Size the pool** — set `ATM_POOL_MAX_CONNECTIONS` ≥ observed peak concurrent
+   connections *per origin* × safety factor (start at 1.5–2×). The value applies to
+   every origin equally (no per-host overrides via Spring Cloud Gateway).
+3. **Recompute FDs** — from *observed* peak FD count, not the theoretical ceiling:
+   `nofile` ≥ observed peak × ≥ 4 (§ Adjusting resources, step 6). If observed
+   outbound FD usage approaches half the limit, raise `nofile` before it binds.
+4. **Re-check native memory** — each connection adds direct buffers; confirm RSS
+   headroom at the chosen container limit (§ Memory sizing scenarios) and re-run the
+   soak (workload 7).
+5. **Watch the saturation signal** — p95/p99 latency approaching the 5 s
+   `acquire-timeout` on a route means that origin's pool is the bottleneck: raise the
+   pool if FD/native headroom exists, or treat the upstream's own connection limit as
+   the real constraint.
 
 ## Graceful shutdown
 
@@ -427,7 +603,9 @@ Measurement tooling:
   above. Drive from a second host so the generator is not the bottleneck.
 - **JVM internals**: JFR (`-XX:StartFlightRecording` via `JAVA_TOOL_OPTIONS`) for
   allocation/GC/thread profiles; `-Xlog:gc*` for **GC pause duration** (p50/p99/max);
-  actuator `/actuator/prometheus` for heap-used, pool metrics, request latency.
+  actuator `/actuator/prometheus` for heap-used, pool metrics (pool gauges require
+  `spring.cloud.gateway.server.webflux.httpclient.pool.metrics: true` in the test
+  environment — § Outbound connection pools), request latency.
 - **Container/host**: `docker stats` sampled per second (or cgroup files:
   `memory.current`, `memory.peak`, `cpu.stat`, `memory.events` for **OOM events**);
   record **native memory and container RSS** alongside heap-used to compute the
@@ -461,8 +639,13 @@ Decision procedure (one knob-pair at a time, re-running the relevant workload):
 4. **CPU limit** — from sustained CPU % during workload 6: keep peak ≤ 70–80 % of the
    limit. TLS-handshake-heavy profiles (workload 3) are usually the driver.
 5. **`ATM_POOL_MAX_CONNECTIONS`** — from observed concurrent upstream connections
-   (actuator pool metrics during workload 2). Raising it raises FD and direct-memory
-   needs — re-check `nofile` and RSS after.
+   *per origin* (actuator pool metrics during workload 2; requires
+   `pool.metrics: true` in the test environment — § Outbound connection pools). The
+   value applies **per distinct upstream origin**, so raising it raises the aggregate
+   ceiling by `(new value − 4000) × origin count`: re-check `nofile` (§ CPU and
+   file-descriptor configuration) and native/RSS headroom after. Saturation shows up
+   first as latency approaching the 5 s `acquire-timeout` on affected routes, then
+   pool-acquire-timeout errors.
 6. **`nofile`** — recompute from peak FD count (workloads 1, 2, 4) with ≥ 4× headroom.
 7. **Stop grace period** — keep 75 s unless the measured drain under load exceeds it
    (it should not: 65 s is the application cap).
@@ -489,6 +672,12 @@ every number remains **provisional**.
 - **Host kernel defaults**: memory/CPU limits use the default cgroup v2 (or v1)
   driver settings of the installed Docker engine; no special kernel configuration
   (including ZRAM) is assumed or required.
+- **Pool semantics verified from the deployed jars**: the per-host pooling,
+  unbounded-pending-queue + 5 s timeout, HTTP/2 multiplexing, and 4000-per-origin
+  behaviour described in § Outbound connection pools were read from the actual
+  `spring-cloud-gateway-server-webflux-5.1.0` / `reactor-netty-*-1.4.0` bytecode in
+  `atm-gateway:25` (not from documentation recall); the capacity numbers themselves
+  remain unvalidated pending § Benchmarking.
 - **Validation performed for this reference** (all on the committed image, this
   host): `docker compose config` resolution; fail-fast on missing required
   variables; container start → `healthy` via the inherited image health check;

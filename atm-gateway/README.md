@@ -52,7 +52,7 @@ The repository is a two-module Maven reactor:
 | [Configuration](docs/configuration.md) | Verified property reference and environment overrides |
 | [Security](docs/security.md) | Implemented transport behaviour and outstanding security requirements |
 | [Implementation Status](docs/implementation-status.md) | Implemented vs. planned vs. unresolved |
-| [Deployment](docs/deployment.md) | Docker Compose deployment reference (resources, JVM/TLS/upstream config, graceful shutdown, benchmarking plan) |
+| [Deployment](docs/deployment.md) | Docker Compose deployment reference (resources, memory sizing scenarios, connection-pool capacity, JVM/TLS/upstream config, graceful shutdown, benchmarking plan) |
 
 ## Technology stack
 
