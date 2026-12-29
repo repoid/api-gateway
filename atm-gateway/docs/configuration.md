@@ -108,15 +108,44 @@ The `dev` file also repeats the same nine empty `ATM_*_BASE_URL` placeholder key
 
 ## Environment variables actually referenced
 
+Complete list of `${VAR:default}` placeholders present in `application.yml`
+(`application-dev.yml` is currently an identical copy, so the same variables apply to both
+profiles):
+
 | Variable | Used by | Default |
 |---|---|---|
-| `ATM_HTTPS_PORT` | default profile `server.port` | `8443` |
-| `ATM_HTTPS_ENABLED` | default profile `server.ssl.enabled` | `true` |
-| `ATM_DEV_PORT` | `dev` profile `server.port` | `8080` |
-| `ATM_DEV_HTTPS_ENABLED` | `dev` profile `server.ssl.enabled` | `false` |
+| `ATM_HTTPS_PORT` | `server.port` | `8443` |
+| `ATM_HTTPS_ENABLED` | `server.ssl.enabled` | `true` |
+| `ATM_SSL_KEY_STORE` | `server.ssl.key-store` | `classpath:keystore.p12` |
+| `ATM_SSL_KEY_STORE_PASSWORD` | `server.ssl.key-store-password` | `changeit` |
+| `ATM_SSL_KEY_STORE_TYPE` | `server.ssl.key-store-type` | `PKCS12` |
+| `ATM_SSL_KEY_ALIAS` | `server.ssl.key-alias` | `atm-gateway` |
+| `ATM_SSL_CLIENT_AUTH` | `server.ssl.client-auth` | `none` |
+| `ATM_POOL_MAX_CONNECTIONS` | `spring.cloud.gateway.server.webflux.httpclient.pool.max-connections` | `4000` |
+| `ATM_SIP_BASE_URL` | `atm.upstreams.sip-base-url` | `http://10.0.16.136:30158` |
+| `ATM_PORTAL_BASE_URL` | `atm.upstreams.portal-base-url` | `http://10.0.16.136:8080` |
+| `ATM_HEALTH_BASE_URL` | `atm.upstreams.health-base-url` (falls back to `ATM_PORTAL_REST_BASE_URL`) | `http://10.0.16.136:30558` |
+| `ATM_PORTAL_REST_BASE_URL` | fallback for `ATM_HEALTH_BASE_URL` | — |
+| `ATM_PROFILER_BASE_URL` | `atm.upstreams.profiler-base-url` | `http://10.0.16.136:30558` |
+| `ATM_CUSTOMER_BASE_URL` | `atm.upstreams.customer-base-url` | `http://10.0.16.136:30558` |
+| `ATM_RAHSAM_BASE_URL` | `atm.upstreams.rahsam-worker-base-url` (falls back to `ATM_RAHASAM_BASE_URL`) | `http://10.0.16.136:32300` |
+| `ATM_RAHASAM_BASE_URL` | legacy fallback for `ATM_RAHSAM_BASE_URL` | — |
+| `ATM_RAHSAM_COMMAND_BASE_URL` | `atm.upstreams.rahsam-command-base-url` | `http://10.0.16.136:32503` |
+| `ATM_RAHSAM_LEGACY_BASE_URL` | `atm.upstreams.rahsam-legacy-base-url` | `http://10.0.16.136:32306` |
+| `ATM_UPDATE_BASE_URL` | `atm.upstreams.update-base-url` | `https://updates.bank.local` |
+| `ATM_MONITORING_GRPC_BASE_URL` | `atm.upstreams.monitoring-grpc-base-url` | `http://192.168.31.59:8000` |
+| `ATM_UI_BASE_URL` | `atm.upstreams.ui-base-url` | `http://127.0.0.1:1` |
+| `ATM_ARCHIVE_MODE` | `atm.archive.mode` | `ftps` |
+| `ATM_ARCHIVE_MAX_FILE_MB` | `atm.archive.max-file-size-mb` | `100` |
+| `ATM_ARCHIVE_FTPS_HOST` | `atm.archive.ftps.host` | `89.235.64.46` |
+| `ATM_ARCHIVE_FTPS_PORT` | `atm.archive.ftps.port` | `990` |
+| `ATM_ARCHIVE_FTPS_TLS` | `atm.archive.ftps.explicit-tls` | `true` |
+| `ATM_ARCHIVE_FTPS_USER` | `atm.archive.ftps.username` | *(empty — inject at runtime)* |
+| `ATM_ARCHIVE_FTPS_PASSWORD` | `atm.archive.ftps.password` | *(empty — inject at runtime)* |
 
 Standard Spring Boot variables (`SPRING_PROFILES_ACTIVE`, `SERVER_PORT`, etc.) also apply
-but are not explicitly referenced by these files.
+but are not explicitly referenced by these files. The Docker image additionally honours
+`SPRING_AOT_ENABLED` (see [README → Docker](../README.md#docker)).
 
 ## Spring Cloud Gateway properties
 

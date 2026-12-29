@@ -1,0 +1,35 @@
+# Build context for atm-gateway/Dockerfile (context = repository root).
+# Only pom.xml, cor-gateway/pom.xml + src, and atm-gateway/pom.xml + src are copied
+# into the image build; everything below is excluded to keep the context small.
+
+# NOTE: atm-gateway/src/main/resources/keystore.p12 must NOT be excluded;
+# it is an intentionally committed test keystore packaged inside the jar.
+
+# VCS
+.git
+.gitignore
+
+# IDE / editor metadata
+.idea
+.vscode
+*.iml
+*.iws
+*.ipr
+.kotlin
+.DS_Store
+
+# Agent / tooling state
+.kilo
+.mvn
+
+# Maven build output (rebuilt inside the image)
+**/target
+
+# Logs and temporary files
+*.log
+/tmp
+atm-gateway/target
+
+# Documentation not needed for the image build
+atm-gateway/docs
+atm-gateway/README.md
