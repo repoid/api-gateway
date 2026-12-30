@@ -27,6 +27,31 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# Load .env (if present) WITHOUT overriding variables already set in the shell
+# environment (same precedence docker compose uses for interpolation), so
+# manifests and status output reflect the effective configuration.
+load_dotenv() {
+  [ -f .env ] || return 0
+  local line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "$key" in ''|*[!A-Za-z0-9_]*) continue ;; esac
+    val="${val%$'\r'}"
+    if [ "${#val}" -ge 2 ]; then
+      case "$val" in
+        \"*\") val="${val:1:${#val}-2}" ;;
+        \'*\') val="${val:1:${#val}-2}" ;;
+      esac
+    fi
+    if [ -z "${!key+x}" ]; then
+      export "$key=$val"
+    fi
+  done < .env
+}
+load_dotenv
+
 COMPOSE=(docker compose -f compose.yaml)
 GATEWAY_CONTAINER="atm-gateway-perf"
 SIM_CONTAINER="atm-perf-simulator"
@@ -87,19 +112,19 @@ cmd_down() {
 }
 
 cmd_profile() {
-  local p="${1:-}" mem cpus res
+  local p="${1:-}" mem cpus res heap
   case "$p" in
-    A) mem=2g; cpus=2; res=1g ;;
-    B) mem=4g; cpus=2; res=2g ;;
-    C) mem=8g; cpus=2; res=4g ;;
-    D) mem=8g; cpus=4; res=4g ;;
-    *) die "usage: $0 profile A|B|C|D  (heap = 50% of memory via MaxRAMPercentage)" ;;
+    A) mem=2g; cpus=2; res=1g; heap=60.0 ;;
+    B) mem=4g; cpus=2; res=2g; heap=70.0 ;;
+    C) mem=8g; cpus=2; res=4g; heap=75.0 ;;
+    D) mem=8g; cpus=4; res=4g; heap=75.0 ;;
+    *) die "usage: $0 profile A|B|C|D  (heap via MaxRAMPercentage: A=60% B=70% C=75% D=75%; experimental starting points, not production-optimal)" ;;
   esac
   set_env PROFILE_MEMORY "$mem"
   set_env PROFILE_CPUS "$cpus"
   set_env PROFILE_MEMORY_RESERVATION "$res"
-  set_env PROFILE_HEAP_PERCENT "50.0"
-  echo "Profile $p written to .env: memory=$mem cpus=$cpus heap=50% ($res reserved)"
+  set_env PROFILE_HEAP_PERCENT "$heap"
+  echo "Profile $p written to .env: memory=$mem cpus=$cpus heap=${heap}% ($res reserved)"
   echo "Apply with: ${COMPOSE[*]} up -d --force-recreate gateway"
 }
 
@@ -202,7 +227,8 @@ write_manifest() { # write_manifest <dir> [scenario]
         "$scenario" "${K6_ROUTE:-/webatm/post-service}" "${K6_METHOD:-POST}" "${K6_REQUEST_TIMEOUT:-60s}"
       printf '  "images": { "gateway": { "ref": "%s", "id": "%s" }, "simulator": { "id": "%s" } },\n' \
         "$gateway_img" "$(image_id "$gateway_img")" "$(image_id "$sim_img")"
-      printf '  "profile": { "memory": "%s", "cpus": %s },\n' "${PROFILE_MEMORY:-2g}" "${PROFILE_CPUS:-2}"
+      printf '  "profile": { "memory": "%s", "cpus": %s, "heapPercent": %s, "reservation": "%s" },\n' \
+        "${PROFILE_MEMORY:-2g}" "${PROFILE_CPUS:-2}" "${PROFILE_HEAP_PERCENT:-50.0}" "${PROFILE_MEMORY_RESERVATION:-1g}"
       printf '  "host": { "cpus": %s, "memTotal": "%s" }\n' "$(nproc)" "$(awk '/MemTotal/ {print $2" kB"}' /proc/meminfo)"
       printf '}\n'
     } > "$dir/manifest.json"

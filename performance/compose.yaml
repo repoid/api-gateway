@@ -39,9 +39,10 @@ services:
       # Host access (external k6 mode) bound to localhost ONLY.
       - "127.0.0.1:${ATM_HTTPS_PORT:-8443}:8443"
     environment:
-      # JVM: MaxRAMPercentage=50 of the container memory limit gives the
-      # profile table's heaps (2g->1g, 4g->2g, 8g->4g). Exec-form ENTRYPOINT
-      # in the image makes the JVM pick this up as PID 1.
+      # JVM: MaxRAMPercentage is configurable per benchmark profile via
+      # PROFILE_HEAP_PERCENT (compose default 50.0; `./run.sh profile` writes
+      # A=60, B=70, C=75, D=75 — experimental starting points). Exec-form
+      # ENTRYPOINT in the image makes the JVM pick this up as PID 1.
       JAVA_TOOL_OPTIONS: >-
         -XX:MaxRAMPercentage=${PROFILE_HEAP_PERCENT:-50.0}
         -XX:+ExitOnOutOfMemoryError

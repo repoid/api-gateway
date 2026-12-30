@@ -70,15 +70,17 @@ working default, so the stack runs without a `.env` file. Key knobs:
 
 ## Benchmark profiles
 
-Heap is always 50% of the memory limit (`-XX:MaxRAMPercentage` via
-`JAVA_TOOL_OPTIONS`; profile D doubles CPU).
+Heap percentage is configurable per profile via `-XX:MaxRAMPercentage`
+(`JAVA_TOOL_OPTIONS` in compose.yaml; `./run.sh profile <X>` writes the
+values below into `.env`). These are **experimental starting points, not
+production-optimal settings**.
 
-| Profile | Memory limit | CPUs | Heap   | Reservation |
-|---------|-------------|------|--------|-------------|
-| A       | 2 GiB       | 2    | 1 GiB  | 1 GiB       |
-| B       | 4 GiB       | 2    | 2 GiB  | 2 GiB       |
-| C       | 8 GiB       | 2    | 4 GiB  | 4 GiB       |
-| D       | 8 GiB       | 4    | 4 GiB  | 4 GiB       |
+| Profile | Memory limit | CPUs | MaxRAMPercentage | Heap (approx.) | Reservation |
+|---------|-------------|------|------------------|----------------|-------------|
+| A       | 2 GiB       | 2    | 60%              | 1.2 GiB        | 1 GiB       |
+| B       | 4 GiB       | 2    | 70%              | 2.8 GiB        | 2 GiB       |
+| C       | 8 GiB       | 2    | 75%              | 6 GiB          | 4 GiB       |
+| D       | 8 GiB       | 4    | 75%              | 6 GiB          | 4 GiB       |
 
 ```bash
 ./run.sh profile C
@@ -136,7 +138,8 @@ Every `run.sh k6` invocation writes to `results/<UTC-ts>-<scenario>-<gitsha>/`:
   timeout, rate/duration/VUs/iterations, ramp/spike/stress stages,
   thresholds); image refs **plus** Docker image IDs and registry `RepoDigests`
   (recorded separately — locally-built images have no repo digest), tool
-  versions; profile limits; pool size; full simulator config (latency, jitter,
+  versions; profile limits including the effective heap percentage (values
+  resolved from `.env`); pool size; full simulator config (latency, jitter,
   seed, deterministic, payload, status, error rate/status/mode, logging,
   sample cap); host CPU/RAM and Docker version.
 
