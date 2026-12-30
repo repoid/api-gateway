@@ -9,7 +9,8 @@
 #   build                 Build the upstream-simulator image
 #   up                    Start gateway+simulator+prometheus+grafana, wait healthy
 #   down [--volumes]      Stop the stack (pass --volumes to drop data)
-#   profile A|B|C|D|E|F   Write profile limits into .env (then: up -d --force-recreate gateway)
+#   profile A|B|C|D|E|F|G|G-control
+#                         Write profile limits into .env (then: up -d --force-recreate gateway)
 #   k6 <scenario> [--external]
 #                         Run a k6 scenario; results go to results/<ts>-<scenario>-<sha>/
 #   manifest [dir]        Write/refresh manifest.json for a results dir (default: newest)
@@ -126,14 +127,25 @@ cmd_profile() {
     # it — see README "Benchmark profiles").
     # Pool acquire timeout stays at the application default (5000 ms).
     F) mem=8g; cpus=4; res=4g; heap=90.0; pool=10000 ;;
-    *) die "usage: $0 profile A|B|C|D|E|F  (heap via MaxRAMPercentage: A=60% B=70% C=75% D=75% E=85% F=90%; experimental starting points, not production-optimal; E and F are aggressive)" ;;
+    # G: per-node candidate for a potential two-node production deployment:
+    # half the resources of D (4 GiB / 2 CPUs) at 75% heap (~3 GiB), with a
+    # 6,000-connection pool instead of the 4,000 application default. G-control
+    # is the IDENTICAL 4 GiB / 2 CPU / 75% heap setup with the default 4,000
+    # pool, so a G-vs-G-control comparison isolates the pool change. In this
+    # harness all upstreams map to ONE simulator origin, so the pool value is
+    # the total outbound ceiling. Pool acquire timeout stays at the
+    # application default (5000 ms).
+    G) mem=4g; cpus=2; res=2g; heap=75.0; pool=6000 ;;
+    G-control) mem=4g; cpus=2; res=2g; heap=75.0; pool=4000 ;;
+    *) die "usage: $0 profile A|B|C|D|E|F|G|G-control  (heap via MaxRAMPercentage: A=60% B=70% C=75% D=75% E=85% F=90% G=75% G-control=75%; experimental starting points, not production-optimal; E and F are aggressive; G/G-control are the two-node per-node candidates)" ;;
   esac
   set_env PROFILE_MEMORY "$mem"
   set_env PROFILE_CPUS "$cpus"
   set_env PROFILE_MEMORY_RESERVATION "$res"
   set_env PROFILE_HEAP_PERCENT "$heap"
   # Profile-defined pool size, written explicitly so switching profiles never
-  # leaks the previous profile's value (A-E: 4000 application default, F: 10000).
+  # leaks the previous profile's value (A-E and G-control: 4000 application
+  # default, F: 10000, G: 6000).
   set_env ATM_POOL_MAX_CONNECTIONS "$pool"
   echo "Profile $p written to .env: memory=$mem cpus=$cpus heap=${heap}% ($res reserved) pool=$pool per origin"
   echo "Apply with: ${COMPOSE[*]} up -d --force-recreate gateway"
@@ -242,6 +254,13 @@ write_manifest() { # write_manifest <dir> [scenario]
     spike) eff_stages="$(eff_or "${K6_SPIKE_STAGES:-}" "$d_stages")" ;;
     stress) eff_stages="$(eff_or "${K6_STRESS_STAGES:-}" "$d_stages")" ;;
   esac
+  # k6 v2.4 validates scenario options strictly and the two ramping executors
+  # accept disjoint VU fields: ramping-vus takes only startVUs. Record the
+  # ignored fields as null so the manifest reflects what k6 actually applied.
+  if [ "$executor" = "ramping-vus" ]; then
+    eff_pre_vus=""
+    eff_max_vus=""
+  fi
   eff_stages_total=""
   if [ -n "$eff_stages" ]; then
     eff_stages_total="$(stages_total "$eff_stages" || true)"

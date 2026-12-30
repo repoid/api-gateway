@@ -41,9 +41,9 @@ services:
     environment:
       # JVM: MaxRAMPercentage is configurable per benchmark profile via
       # PROFILE_HEAP_PERCENT (compose default 50.0; `./run.sh profile` writes
-      # A=60, B=70, C=75, D=75, E=85 — experimental starting points; E is
-      # aggressive). Exec-form ENTRYPOINT in the image makes the JVM pick
-      # this up as PID 1.
+      # A=60, B=70, C=75, D=75, E=85, F=90, G=75, G-control=75 — experimental
+      # starting points; E and F are aggressive). Exec-form ENTRYPOINT in the
+      # image makes the JVM pick this up as PID 1.
       JAVA_TOOL_OPTIONS: >-
         -XX:MaxRAMPercentage=${PROFILE_HEAP_PERCENT:-50.0}
         -XX:+ExitOnOutOfMemoryError
@@ -53,13 +53,13 @@ services:
       SPRING_CLOUD_GATEWAY_SERVER_WEBFLUX_METRICS_ENABLED: "true"
       SPRING_CLOUD_GATEWAY_SERVER_WEBFLUX_HTTPCLIENT_POOL_METRICS: "true"
 
-      # Outbound pool size PER remote host:port (not global). Profiles A-E use
-      # 4000 (application default); Profile F uses 10000. NOTE: in this
-      # harness every upstream URL below points at ONE simulator origin, so
-      # the gateway holds a single pool and this value IS the total outbound
-      # ceiling. (A real deployment with nine distinct origins would get nine
-      # pools and a 9 x 10,000 = 90,000 theoretical aggregate - beyond the
-      # nofile ulimit below; see README "Benchmark profiles".)
+      # Outbound pool size PER remote host:port (not global). Profiles A-E and
+      # G-control use 4000 (application default); F uses 10000; G uses 6000.
+      # NOTE: in this harness every upstream URL below points at ONE simulator
+      # origin, so the gateway holds a single pool and this value IS the total
+      # outbound ceiling. (A real deployment with nine distinct origins would
+      # get nine pools and a 9 x 10,000 = 90,000 theoretical aggregate -
+      # beyond the nofile ulimit below; see README "Benchmark profiles".)
       # Pool acquire timeout is the application default (5000 ms,
       # application.yml; not overridden here).
       ATM_POOL_MAX_CONNECTIONS: ${ATM_POOL_MAX_CONNECTIONS:-4000}
@@ -92,8 +92,9 @@ services:
       # Same FD budget reasoning as the production compose: pool (4000) +
       # inbound connections + ephemeral ports + handles. In this harness the
       # outbound pool is a SINGLE origin (all ATM_*_BASE_URL -> simulator), so
-      # even Profile F's 10,000 fits with room to spare. A nine-origin
-      # deployment at 10,000 per origin would theoretically need 90,000 FDs -
+      # even Profile F's 10,000 (or G's 6,000) fits with room to spare. A
+      # nine-origin deployment at 10,000 per origin would theoretically need
+      # 90,000 FDs -
       # beyond this limit; do not treat F as validated at that aggregate
       # (see README "Benchmark profiles"). That 90,000 figure does NOT apply
       # to the performance harness itself.
@@ -103,7 +104,8 @@ services:
     deploy:
       resources:
         # Profile A default (2 GiB / 2 CPUs / 1 GiB heap). run.sh maps
-        # PROFILE=A|B|C|D|E onto these; see README "Benchmark profiles".
+        # PROFILE=A|B|C|D|E|F|G|G-control onto these; see README
+        # "Benchmark profiles".
         limits:
           cpus: ${PROFILE_CPUS:-2}
           memory: ${PROFILE_MEMORY:-2g}

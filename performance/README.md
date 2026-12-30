@@ -83,6 +83,7 @@ production-optimal settings**.
 | D       | 8 GiB       | 4    | 75%              | 6 GiB          | 4 GiB       |
 | E       | 8 GiB       | 4    | 85%              | 6.8 GiB        | 4 GiB       |
 | F       | 8 GiB       | 4    | 90%              | 7.2 GiB        | 4 GiB       |
+| G       | 4 GiB       | 2    | 75%              | 3 GiB          | 2 GiB       |
 
 Profile E is identical to Profile D except for the heap percentage: 85% of
 the 8 GiB limit targets ~6.8 GiB maximum heap, leaving ~1.2 GiB of the
@@ -100,6 +101,20 @@ acquire timeout remains the application default of 5000 ms
 (`application.yml`; not overridden). **Starting F successfully does not make
 it safe** — whether it works well under load must be measured.
 
+Profile G is the **per-node candidate for a potential two-node production
+deployment**: half the resources of D (4 GiB memory limit / 2 CPUs, 2 GiB
+reservation), 75% heap (~3 GiB maximum), and a 6,000-connection outbound pool
+instead of the 4,000 application default (`ATM_POOL_MAX_CONNECTIONS=6000`;
+one origin in this harness, so it is the total pool). Acquire timeout stays
+at the 5000 ms application default and `nofile` stays at 65,536. **G-control**
+is the identical 4 GiB / 2 CPU / 75% heap setup with the default 4,000 pool,
+so a G-versus-G-control comparison isolates the effect of the pool size.
+With a 75% heap target on a 4 GiB limit, ~1 GiB of the container budget is
+left for non-heap memory (metaspace, thread stacks, code cache, direct
+buffers, GC overhead) — native-memory headroom is the main risk to watch
+under load, and a successful benchmark alone does not establish production
+safety.
+
 ```bash
 ./run.sh profile C
 docker compose -f compose.yaml up -d --force-recreate gateway
@@ -108,13 +123,13 @@ docker compose -f compose.yaml up -d --force-recreate gateway
 The outbound connection pool size is **per remote host:port, not global**.
 In this performance harness, `compose.yaml` maps **every** upstream URL
 (`ATM_*_BASE_URL`) to a single simulator origin (`http://upstream-simulator:8080`),
-so the gateway holds **one** pool: Profiles A–E cap it at 4,000 and Profile F
-at 10,000 — that value is the harness's total outbound ceiling. F raises the
-per-origin ceiling so pool saturation, pending acquisitions and acquire
-timeouts can be observed under load. `./run.sh profile <X>` also rewrites
-`ATM_POOL_MAX_CONNECTIONS` (4000 for A–E, 10000 for F), so switching profiles
-never leaks the previous pool size. The 16-run pool matrix is deferred by
-design.
+so the gateway holds **one** pool: Profiles A–E and G-control cap it at 4,000,
+Profile F at 10,000 and Profile G at 6,000 — that value is the harness's total
+outbound ceiling. F and G raise the per-origin ceiling so pool saturation,
+pending acquisitions and acquire timeouts can be observed under load.
+`./run.sh profile <X>` also rewrites `ATM_POOL_MAX_CONNECTIONS` (4000 for
+A–E and G-control, 10000 for F, 6000 for G), so switching profiles never
+leaks the previous pool size. The 16-run pool matrix is deferred by design.
 
 **Application deployment (not this harness):** production/dev routing can
 define up to nine distinct upstream origins, and each origin gets its own
