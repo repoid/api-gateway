@@ -53,7 +53,12 @@ services:
       SPRING_CLOUD_GATEWAY_SERVER_WEBFLUX_METRICS_ENABLED: "true"
       SPRING_CLOUD_GATEWAY_SERVER_WEBFLUX_HTTPCLIENT_POOL_METRICS: "true"
 
-      # Outbound pool: fixed 4000 per origin (matches application default).
+      # Outbound pool size PER remote host:port (not global). Profiles A-E use
+      # 4000 (application default); Profile F uses 10000. The dev routing
+      # config has nine distinct origins, so F's theoretical aggregate is
+      # 9 x 10,000 = 90,000 connections - beyond the nofile ulimit below.
+      # Pool acquire timeout is the application default (5000 ms,
+      # application.yml; not overridden here).
       ATM_POOL_MAX_CONNECTIONS: ${ATM_POOL_MAX_CONNECTIONS:-4000}
 
       # --- Upstream repoint: EXACT variable names from application.yml -------
@@ -82,7 +87,10 @@ services:
       ATM_ARCHIVE_FTPS_PASSWORD: ""
     ulimits:
       # Same FD budget reasoning as the production compose: pool (4000) +
-      # inbound connections + ephemeral ports + handles.
+      # inbound connections + ephemeral ports + handles. NOTE: Profile F's
+      # 10,000-per-origin pool does NOT raise this limit; nine origins would
+      # theoretically need 90,000 FDs. Do not treat F as validated at that
+      # aggregate - see README "Benchmark profiles".
       nofile:
         soft: 65536
         hard: 65536

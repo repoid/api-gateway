@@ -9,7 +9,7 @@
 #   build                 Build the upstream-simulator image
 #   up                    Start gateway+simulator+prometheus+grafana, wait healthy
 #   down [--volumes]      Stop the stack (pass --volumes to drop data)
-#   profile A|B|C|D|E     Write profile limits into .env (then: up -d --force-recreate gateway)
+#   profile A|B|C|D|E|F   Write profile limits into .env (then: up -d --force-recreate gateway)
 #   k6 <scenario> [--external]
 #                         Run a k6 scenario; results go to results/<ts>-<scenario>-<sha>/
 #   manifest [dir]        Write/refresh manifest.json for a results dir (default: newest)
@@ -112,20 +112,29 @@ cmd_down() {
 }
 
 cmd_profile() {
-  local p="${1:-}" mem cpus res heap
+  local p="${1:-}" mem cpus res heap pool
   case "$p" in
-    A) mem=2g; cpus=2; res=1g; heap=60.0 ;;
-    B) mem=4g; cpus=2; res=2g; heap=70.0 ;;
-    C) mem=8g; cpus=2; res=4g; heap=75.0 ;;
-    D) mem=8g; cpus=4; res=4g; heap=75.0 ;;
-    E) mem=8g; cpus=4; res=4g; heap=85.0 ;;
-    *) die "usage: $0 profile A|B|C|D|E  (heap via MaxRAMPercentage: A=60% B=70% C=75% D=75% E=85%; experimental starting points, not production-optimal; E is aggressive)" ;;
+    A) mem=2g; cpus=2; res=1g; heap=60.0; pool=4000 ;;
+    B) mem=4g; cpus=2; res=2g; heap=70.0; pool=4000 ;;
+    C) mem=8g; cpus=2; res=4g; heap=75.0; pool=4000 ;;
+    D) mem=8g; cpus=4; res=4g; heap=75.0; pool=4000 ;;
+    E) mem=8g; cpus=4; res=4g; heap=85.0; pool=4000 ;;
+    # F: aggressive maximum-performance experiment. Same limits as D/E with
+    # 90% heap, plus a 10,000-connection pool PER remote host:port (the dev
+    # routing config has nine origins -> theoretical 90,000 aggregate, beyond
+    # the container's 65,536 nofile ulimit; see README "Benchmark profiles").
+    # Pool acquire timeout stays at the application default (5000 ms).
+    F) mem=8g; cpus=4; res=4g; heap=90.0; pool=10000 ;;
+    *) die "usage: $0 profile A|B|C|D|E|F  (heap via MaxRAMPercentage: A=60% B=70% C=75% D=75% E=85% F=90%; experimental starting points, not production-optimal; E and F are aggressive)" ;;
   esac
   set_env PROFILE_MEMORY "$mem"
   set_env PROFILE_CPUS "$cpus"
   set_env PROFILE_MEMORY_RESERVATION "$res"
   set_env PROFILE_HEAP_PERCENT "$heap"
-  echo "Profile $p written to .env: memory=$mem cpus=$cpus heap=${heap}% ($res reserved)"
+  # Profile-defined pool size, written explicitly so switching profiles never
+  # leaks the previous profile's value (A-E: 4000 application default, F: 10000).
+  set_env ATM_POOL_MAX_CONNECTIONS "$pool"
+  echo "Profile $p written to .env: memory=$mem cpus=$cpus heap=${heap}% ($res reserved) pool=$pool per origin"
   echo "Apply with: ${COMPOSE[*]} up -d --force-recreate gateway"
 }
 

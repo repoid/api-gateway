@@ -82,6 +82,7 @@ production-optimal settings**.
 | C       | 8 GiB       | 2    | 75%              | 6 GiB          | 4 GiB       |
 | D       | 8 GiB       | 4    | 75%              | 6 GiB          | 4 GiB       |
 | E       | 8 GiB       | 4    | 85%              | 6.8 GiB        | 4 GiB       |
+| F       | 8 GiB       | 4    | 90%              | 7.2 GiB        | 4 GiB       |
 
 Profile E is identical to Profile D except for the heap percentage: 85% of
 the 8 GiB limit targets ~6.8 GiB maximum heap, leaving ~1.2 GiB of the
@@ -91,14 +92,42 @@ effect of heap percentage under identical memory and CPU limits. **85% is an
 aggressive experimental setting, not a production recommendation**; whether it
 is safe under heavy workloads has not been established.
 
+Profile F is the **aggressive maximum-performance experimental profile**: the
+same 8 GiB / 4 CPU limits as D and E, 90% heap (~7.2 GiB), and a
+10,000-connection outbound pool (`ATM_POOL_MAX_CONNECTIONS=10000`). Pool
+acquire timeout remains the application default of 5000 ms
+(`application.yml`; not overridden). **Starting F successfully does not make
+it safe** — whether it works well under load must be measured.
+
 ```bash
 ./run.sh profile C
 docker compose -f compose.yaml up -d --force-recreate gateway
 ```
 
-The outbound connection pool is fixed at 4000 per origin
-(`ATM_POOL_MAX_CONNECTIONS`, matching the application default) for all
-profiles. The 16-run pool matrix is deferred by design.
+The outbound connection pool size is **per remote host:port, not global**.
+Profiles A–E use 4000 per origin (the application default). The development
+routing configuration has **nine distinct upstream origins**, so Profile F's
+10,000 per origin means a theoretical aggregate of 9 × 10,000 = **90,000
+connections**. The container's `nofile` ulimit is **65,536**: 90,000
+simultaneous connections are **not** supported and must not be claimed. F
+raises the per-origin ceiling so pool saturation, pending acquisitions and
+acquire timeouts can be observed under load; the aggregate FD budget remains
+the hard constraint. `./run.sh profile <X>` also rewrites
+`ATM_POOL_MAX_CONNECTIONS` (4000 for A–E, 10000 for F), so switching profiles
+never leaks the previous pool size. The 16-run pool matrix is deferred by
+design.
+
+**Measured (2026-12-30, `ramping-vus` probes against the dev routing):** the
+per-origin pool ceiling is not the binding constraint at realistic load. At
+3,000 VUs (~13k req/s) the pool peaked around 2.2k connections with zero
+pending acquisitions and zero failures under both D (4,000) and F (10,000);
+D and F were statistically indistinguishable (p95 220 ms vs 217 ms). At
+6,000 VUs under D the gateway saturated its 4-CPU allocation and k6 logged
+0.11% client-side 60 s timeouts — yet the pool still peaked below 2.2k with
+pending acquisitions confined to a single 5 s sample. Raising the ceiling to
+12,000/16,000 is therefore **not justified by current evidence**: the pool
+would have to bind before CPU or the aggregate FD budget does, and neither
+probe came close. Re-measure before changing the ceiling.
 
 ## k6 scenarios
 
