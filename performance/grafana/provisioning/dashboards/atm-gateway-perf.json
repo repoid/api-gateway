@@ -23,10 +23,93 @@
   },
   "panels": [
     {
+      "id": 100,
+      "type": "row",
+      "title": "Load Generator (k6)",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "panels": []
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "k6 request rate (req/s) by endpoint + status",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "sum(rate(k6_http_reqs_total[1m])) by (name, status)",
+          "legendFormat": "{{name}} {{status}}"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "k6 request latency percentiles (seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        { "expr": "avg(k6_http_req_duration_med)", "legendFormat": "median" },
+        { "expr": "avg(k6_http_req_duration_p90)", "legendFormat": "p90" },
+        { "expr": "avg(k6_http_req_duration_p95)", "legendFormat": "p95" },
+        { "expr": "avg(k6_http_req_duration_p99)", "legendFormat": "p99" },
+        { "expr": "avg(k6_http_req_duration_max)", "legendFormat": "max" }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "k6 connection time breakdown (p95, seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 9 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        { "expr": "avg(k6_http_req_waiting_p95)", "legendFormat": "waiting" },
+        { "expr": "avg(k6_http_req_connecting_p95)", "legendFormat": "connecting" },
+        { "expr": "avg(k6_http_req_sending_p95)", "legendFormat": "sending" },
+        { "expr": "avg(k6_http_req_receiving_p95)", "legendFormat": "receiving" },
+        { "expr": "avg(k6_http_req_blocked_p95)", "legendFormat": "blocked" },
+        { "expr": "avg(k6_http_req_tls_handshaking_p95)", "legendFormat": "tls handshake" }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "k6 throughput, iterations, checks",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 9 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": [
+          {
+            "matcher": { "id": "byRegexp", "options": "/data (received|sent)/" },
+            "properties": [ { "id": "unit", "value": "Bps" } ]
+          }
+        ]
+      },
+      "targets": [
+        { "expr": "rate(k6_data_received_total[1m])", "legendFormat": "data received" },
+        { "expr": "rate(k6_data_sent_total[1m])", "legendFormat": "data sent" },
+        { "expr": "sum(rate(k6_iterations_total[1m]))", "legendFormat": "iterations/s" },
+        { "expr": "avg(k6_checks_rate)", "legendFormat": "checks/s" }
+      ]
+    },
+    {
+      "id": 101,
+      "type": "row",
+      "title": "Gateway HTTP Performance",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 17 },
+      "panels": []
+    },
+    {
       "id": 1,
       "type": "timeseries",
       "title": "Request rate (req/s) by routeId + status",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 18 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
       "targets": [
@@ -37,32 +120,10 @@
       ]
     },
     {
-      "id": 2,
-      "type": "timeseries",
-      "title": "Latency p50 / p95 / p99 (seconds)",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
-      "targets": [
-        {
-          "expr": "histogram_quantile(0.50, sum(rate(spring_cloud_gateway_requests_seconds_bucket{routeId=~\"$routeId\"}[1m])) by (le))",
-          "legendFormat": "p50"
-        },
-        {
-          "expr": "histogram_quantile(0.95, sum(rate(spring_cloud_gateway_requests_seconds_bucket{routeId=~\"$routeId\"}[1m])) by (le))",
-          "legendFormat": "p95"
-        },
-        {
-          "expr": "histogram_quantile(0.99, sum(rate(spring_cloud_gateway_requests_seconds_bucket{routeId=~\"$routeId\"}[1m])) by (le))",
-          "legendFormat": "p99"
-        }
-      ]
-    },
-    {
       "id": 3,
       "type": "stat",
       "title": "5xx rate (fraction of requests)",
-      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 8 },
+      "gridPos": { "h": 8, "w": 4, "x": 8, "y": 18 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "percentunit", "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "yellow", "value": 0.01 }, { "color": "red", "value": 0.05 } ] } }, "overrides": [] },
       "targets": [
@@ -73,10 +134,55 @@
       ]
     },
     {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Gateway latency: mean and max (seconds)",
+      "description": "Spring Cloud Gateway exports only _count/_sum/_max for spring_cloud_gateway_requests_seconds (no histogram buckets), so server-side percentiles are not available. Mean = rate(_sum)/rate(_count); max = _max gauge.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 18 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "sum(rate(spring_cloud_gateway_requests_seconds_sum{routeId=~\"$routeId\"}[1m])) / sum(rate(spring_cloud_gateway_requests_seconds_count{routeId=~\"$routeId\"}[1m]))",
+          "legendFormat": "mean"
+        },
+        {
+          "expr": "max(spring_cloud_gateway_requests_seconds_max{routeId=~\"$routeId\"})",
+          "legendFormat": "max"
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Outbound HTTP client: mean and max latency (seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 26 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "sum(rate(http_client_requests_seconds_sum[1m])) / sum(rate(http_client_requests_seconds_count[1m]))",
+          "legendFormat": "mean"
+        },
+        {
+          "expr": "max(http_client_requests_seconds_max)",
+          "legendFormat": "max"
+        }
+      ]
+    },
+    {
+      "id": 102,
+      "type": "row",
+      "title": "Connection Pool (Reactor Netty)",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 34 },
+      "panels": []
+    },
+    {
       "id": 4,
       "type": "timeseries",
-      "title": "Reactor Netty pool connections (total / active / idle)",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "title": "Pool connections (total / active / idle / pending)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 35 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
       "targets": [
@@ -103,10 +209,40 @@
       ]
     },
     {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Pending acquisition + connection lifetime (mean, seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 35 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "sum(rate(reactor_netty_connection_provider_pending_connections_time_seconds_sum[1m])) / sum(rate(reactor_netty_connection_provider_pending_connections_time_seconds_count[1m]))",
+          "legendFormat": "pending acquisition (mean)"
+        },
+        {
+          "expr": "sum(rate(reactor_netty_connection_provider_connections_lifetime_seconds_sum[1m])) / sum(rate(reactor_netty_connection_provider_connections_lifetime_seconds_count[1m]))",
+          "legendFormat": "connection lifetime (mean)"
+        },
+        {
+          "expr": "reactor_netty_connection_provider_max_pending_connections",
+          "legendFormat": "max pending"
+        }
+      ]
+    },
+    {
+      "id": 103,
+      "type": "row",
+      "title": "JVM and Garbage Collection",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 43 },
+      "panels": []
+    },
+    {
       "id": 5,
       "type": "timeseries",
       "title": "JVM heap used (by pool)",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 44 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
       "targets": [
@@ -124,7 +260,7 @@
       "id": 6,
       "type": "timeseries",
       "title": "GC pause time (s/s)",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 44 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
       "targets": [
@@ -135,28 +271,90 @@
       ]
     },
     {
+      "id": 23,
+      "type": "timeseries",
+      "title": "GC pause count (pauses/s)",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 44 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "sum(rate(jvm_gc_pause_seconds_count[1m])) by (action)",
+          "legendFormat": "{{action}}"
+        }
+      ]
+    },
+    {
+      "id": 104,
+      "type": "row",
+      "title": "Container Resources (gateway container)",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 52 },
+      "panels": []
+    },
+    {
+      "id": 24,
+      "type": "text",
+      "title": "Note: no per-container metrics",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 53 },
+      "options": {
+        "mode": "markdown",
+        "content": "cAdvisor is **not** running: no usable image is reachable from this host (gcr.io blocked; Docker Hub `google/cadvisor` tops out at v0.33.0, which fails on cgroup v2 with \"mountpoint for cpu not found\").\n\nThe JVM runs as **PID 1** inside the gateway container, so `process_*` metrics reflect the container itself: `process_cpu_usage` is the container's CPU usage relative to its CPU limit, and `process_files_open_files` tracks its FD usage against the 65536 ulimit.\n\nContainer memory vs limit is visible via `jvm_memory_*` (heap) and the profile's `PROFILE_MEMORY` setting."
+      }
+    },
+    {
       "id": 7,
       "type": "timeseries",
-      "title": "CPU: process vs system usage",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "title": "CPU: process (container) vs system usage",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 53 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "percentunit" }, "overrides": [] },
       "targets": [
         {
           "expr": "process_cpu_usage",
-          "legendFormat": "process"
+          "legendFormat": "process (container CPU / limit)"
         },
         {
           "expr": "system_cpu_usage",
           "legendFormat": "system"
+        },
+        {
+          "expr": "system_load_average_1m",
+          "legendFormat": "load 1m"
         }
       ]
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "File descriptors (open / max)",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 53 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "process_files_open_files",
+          "legendFormat": "open"
+        },
+        {
+          "expr": "process_files_max_files",
+          "legendFormat": "max (ulimit 65536)"
+        }
+      ]
+    },
+    {
+      "id": 105,
+      "type": "row",
+      "title": "Upstream Simulator",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 61 },
+      "panels": []
     },
     {
       "id": 8,
       "type": "timeseries",
       "title": "Simulator: requests + errors (req/s)",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 62 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
       "targets": [
@@ -174,7 +372,7 @@
       "id": 9,
       "type": "timeseries",
       "title": "Simulator latency p50/p95/p99 (seconds)",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 62 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
       "targets": [

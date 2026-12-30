@@ -384,16 +384,28 @@ cmd_k6() {
   # Exit status: the pipeline ends in `tee`, and pipefail would otherwise make
   # a k6 failure abort the script before the manifest is written. Capture the
   # pipeline status, always write the manifest, then propagate k6's status.
+  #
+  # Observability: push k6 metrics to Prometheus via remote write
+  # (experimental-prometheus-rw; the output's url= CLI param is ignored by
+  # k6 v2.x, so the target comes from K6_PROMETHEUS_RW_SERVER_URL — compose
+  # sets it for container mode, external mode defaults to the localhost
+  # binding). Set K6_PROM_REMOTE_WRITE=off to skip the output.
+  local rw_args=()
+  if [ "${K6_PROM_REMOTE_WRITE:-on}" != "off" ]; then
+    rw_args=(--out experimental-prometheus-rw)
+  fi
   local rc=0
   if [ "$mode" = "container" ]; then
     "${COMPOSE[@]}" run --rm -u "$(id -u):$(id -g)" k6 \
-      run --insecure-skip-tls-verify "/k6/$script" \
+      run --insecure-skip-tls-verify "${rw_args[@]}" "/k6/$script" \
       --summary-export "/results/$rel/summary.json" 2>&1 | tee "$dir/k6.log" || rc=$?
   else
     need k6
     echo "Running k6 from host against $GATEWAY_HOST (external mode)..."
     K6_URL="$GATEWAY_HOST" \
-      k6 run --insecure-skip-tls-verify "k6/$script" \
+    K6_PROMETHEUS_RW_SERVER_URL="${K6_PROM_REMOTE_WRITE_URL:-http://127.0.0.1:9090/api/v1/write}" \
+    K6_PROMETHEUS_RW_TREND_STATS="${K6_PROM_RW_TREND_STATS:-avg,min,max,med,p(90),p(95),p(99)}" \
+      k6 run --insecure-skip-tls-verify "${rw_args[@]}" "k6/$script" \
       --summary-export "$dir/summary.json" 2>&1 | tee "$dir/k6.log" || rc=$?
   fi
 

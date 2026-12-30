@@ -167,6 +167,17 @@ services:
       K6_RAMP_STAGES: ${K6_RAMP_STAGES:-}
       K6_SPIKE_STAGES: ${K6_SPIKE_STAGES:-}
       K6_STRESS_STAGES: ${K6_STRESS_STAGES:-}
+      # k6 -> Prometheus remote write (experimental-prometheus-rw output).
+      # k6 v2.4.0 ignores the `url=` CLI param for this output, so the target
+      # is configured via this env var (verified experimentally). Set
+      # K6_PROM_REMOTE_WRITE_URL to override; run.sh skips the output entirely
+      # when K6_PROM_REMOTE_WRITE=off.
+      K6_PROMETHEUS_RW_SERVER_URL: ${K6_PROM_REMOTE_WRITE_URL:-http://prometheus:9090/api/v1/write}
+      # Trend statistics exported per time series. k6 v2.4.0 validates these
+      # strictly: only the names avg/min/max/med/count and the native
+      # p(N) form are accepted (bare "95", "p95", "median" are rejected);
+      # default is p99 only. Verified experimentally.
+      K6_PROMETHEUS_RW_TREND_STATS: ${K6_PROM_RW_TREND_STATS:-avg,min,max,med,p(90),p(95),p(99)}
     entrypoint: ["k6"]
     networks:
       - perf-net
@@ -185,11 +196,21 @@ services:
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=${PROM_RETENTION:-6h}
       - --web.enable-lifecycle
+      # Accept k6 remote-write pushes at /api/v1/write (Load Generator metrics).
+      - --web.enable-remote-write-receiver
     networks:
       - perf-net
     depends_on:
       - gateway
       - upstream-simulator
+
+  # NOTE: no cAdvisor service. Per-container metrics would need it, but no
+  # usable image is reachable from this host: gcr.io/cadvisor/cadvisor is
+  # blocked (403) and Docker Hub's google/cadvisor tops out at v0.33.0,
+  # which fails on cgroup v2 hosts ("mountpoint for cpu not found"). The
+  # dashboard's Container Resources section therefore uses the gateway JVM's
+  # own process/system metrics (the JVM is PID 1 in the container, so
+  # process_cpu_usage tracks container CPU) and documents this limitation.
 
   # --- Grafana: provisioned datasource + dashboard ---------------------------
   grafana:

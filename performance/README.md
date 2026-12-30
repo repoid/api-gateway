@@ -173,11 +173,33 @@ manifest with `./run.sh manifest [dir]`. Simulator-side percentiles:
   not need a prior smoke run.
 - **Prometheus** scrapes every 1s; retention 6h (`PROM_RETENTION`). The
   `insecure_skip_verify: true` TLS setting is scoped to this test stack and
-  the image's bundled TEST keystore only.
+  the image's bundled TEST keystore only. It also runs with
+  `--web.enable-remote-write-receiver` so k6 can push its own metrics to
+  `/api/v1/write`.
+- **k6 → Prometheus remote write**: every `run.sh k6` run pushes load-generator
+  metrics via the `experimental-prometheus-rw` output (deprecated in k6 v2.4,
+  removed in v3 — `opentelemetry` is the migration path). k6 ignores the
+  `url=` CLI param, so the target is set through `K6_PROMETHEUS_RW_SERVER_URL`
+  (compose: `http://prometheus:9090/api/v1/write`; external mode:
+  `http://127.0.0.1:9090/api/v1/write`). Set `K6_PROM_REMOTE_WRITE=off` to
+  skip the output. Trend stats default to
+  `avg,min,max,med,p(90),p(95),p(99)` (`K6_PROM_RW_TREND_STATS`; k6 accepts
+  only these names — bare `95`/`p95`/`median` are rejected), exported as
+  `k6_http_reqs_total`, `k6_http_req_duration_{avg,min,max,med,p90,p95,p99}`,
+  `k6_http_req_{waiting,connecting,sending,receiving,blocked,tls_handshaking}_p*`,
+  `k6_checks_rate`, `k6_iterations_total`, `k6_data_{received,sent}_total`.
 - **Grafana** dashboard `ATM Gateway - Performance` is provisioned
-  automatically (folder *Performance*): request rate by route/status, p50/95/99
-  latency, 5xx rate, pool connections, JVM heap, GC pauses, CPU, simulator
-  throughput/latency. A `routeId` template variable filters all gateway panels.
+  automatically (folder *Performance*) with six sections: **Load Generator
+  (k6)** (request rate, latency percentiles, connection-time breakdown,
+  throughput/iterations/checks), **Gateway HTTP Performance**, **Connection
+  Pool**, **JVM and Garbage Collection**, **Container Resources**, **Upstream
+  Simulator**. A `routeId` template variable filters the gateway panels.
+  Caveats: the gateway timer exports only `_count/_sum/_max` (no histogram
+  buckets), so gateway percentiles are unavailable server-side — the dashboard
+  shows mean + max instead (k6 provides client-side percentiles); and there is
+  **no cAdvisor** (no usable image on this cgroup v2 host), so the Container
+  Resources section uses the gateway JVM's own `process_*` metrics (JVM is
+  PID 1 in the container).
 
 ## Simulator
 
