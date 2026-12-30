@@ -24,6 +24,19 @@
             <version>${project.version}</version>
         </dependency>
 
+        <!-- Traffic logging -->
+        <dependency>
+            <groupId>ir.bmi</groupId>
+            <artifactId>traffic-logging-spring-cloud-gateway</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>ir.bmi</groupId>
+            <artifactId>traffic-logging-logback</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
         <!-- Testing -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

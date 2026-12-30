@@ -5,7 +5,7 @@ spring:
   application:
     name: atm-gateway
   config:
-    import: classpath:route.yml
+    import: classpath:route.yml,optional:classpath:log.yml
   lifecycle:
     # Drain in-flight 2200 cash withdrawals (max 55s upstream + margin) before pod SIGTERM
     timeout-per-shutdown-phase: 65s

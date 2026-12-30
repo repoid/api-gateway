@@ -13,6 +13,9 @@
     <description>Modular API Gateway Platform</description>
 
     <modules>
+        <module>traffic-logging</module>
+        <module>traffic-logging-spring-cloud-gateway</module>
+        <module>traffic-logging-logback</module>
         <module>cor-gateway</module>
         <module>atm-gateway</module>
     </modules>
@@ -60,15 +63,21 @@
                     <version>${spring-boot.version}</version>
                 </plugin>
 
-                <plugin>
-                    <groupId>org.apache.maven.plugins</groupId>
-                    <artifactId>maven-compiler-plugin</artifactId>
-                    <version>3.14.1</version>
-                    <configuration>
-                        <release>${maven.compiler.release}</release>
-                        <parameters>true</parameters>
-                    </configuration>
-                </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.14.1</version>
+                <configuration>
+                    <release>${maven.compiler.release}</release>
+                    <parameters>true</parameters>
+                </configuration>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <version>3.5.0</version>
+            </plugin>
 
             </plugins>
         </pluginManagement>

@@ -1,0 +1,26 @@
+# Traffic logging configuration (Stage 1).
+# Off by default; enable per environment with gateway-logging.traffic.enabled=true
+# and gateway-logging.logback.enabled=true (app-log export is opt-in only).
+gateway-logging:
+  traffic:
+    enabled: false
+    correlation:
+      header-name: X-Correlation-Id
+    queue:
+      capacity: 8192
+      overflow-policy: DROP_NEWEST
+    batch:
+      size: 256
+      max-delay: 250ms
+    retry:
+      max-attempts: 3
+      initial-backoff: 50ms
+      max-backoff: 1s
+    shutdown:
+      drain-timeout: 10s
+    policy:
+      headers-enabled: false
+      bodies-enabled: false
+  logback:
+    enabled: false
+    format: json
