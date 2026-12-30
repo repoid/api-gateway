@@ -81,6 +81,15 @@ production-optimal settings**.
 | B       | 4 GiB       | 2    | 70%              | 2.8 GiB        | 2 GiB       |
 | C       | 8 GiB       | 2    | 75%              | 6 GiB          | 4 GiB       |
 | D       | 8 GiB       | 4    | 75%              | 6 GiB          | 4 GiB       |
+| E       | 8 GiB       | 4    | 85%              | 6.8 GiB        | 4 GiB       |
+
+Profile E is identical to Profile D except for the heap percentage: 85% of
+the 8 GiB limit targets ~6.8 GiB maximum heap, leaving ~1.2 GiB of the
+container budget for non-heap memory (metaspace, thread stacks, code cache,
+direct buffers, GC overhead). The intended D-versus-E comparison isolates the
+effect of heap percentage under identical memory and CPU limits. **85% is an
+aggressive experimental setting, not a production recommendation**; whether it
+is safe under heavy workloads has not been established.
 
 ```bash
 ./run.sh profile C

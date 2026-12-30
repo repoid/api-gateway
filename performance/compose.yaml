@@ -41,8 +41,9 @@ services:
     environment:
       # JVM: MaxRAMPercentage is configurable per benchmark profile via
       # PROFILE_HEAP_PERCENT (compose default 50.0; `./run.sh profile` writes
-      # A=60, B=70, C=75, D=75 — experimental starting points). Exec-form
-      # ENTRYPOINT in the image makes the JVM pick this up as PID 1.
+      # A=60, B=70, C=75, D=75, E=85 — experimental starting points; E is
+      # aggressive). Exec-form ENTRYPOINT in the image makes the JVM pick
+      # this up as PID 1.
       JAVA_TOOL_OPTIONS: >-
         -XX:MaxRAMPercentage=${PROFILE_HEAP_PERCENT:-50.0}
         -XX:+ExitOnOutOfMemoryError
@@ -88,7 +89,7 @@ services:
     deploy:
       resources:
         # Profile A default (2 GiB / 2 CPUs / 1 GiB heap). run.sh maps
-        # PROFILE=A|B|C|D onto these; see README "Benchmark profiles".
+        # PROFILE=A|B|C|D|E onto these; see README "Benchmark profiles".
         limits:
           cpus: ${PROFILE_CPUS:-2}
           memory: ${PROFILE_MEMORY:-2g}

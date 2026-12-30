@@ -9,7 +9,7 @@
 #   build                 Build the upstream-simulator image
 #   up                    Start gateway+simulator+prometheus+grafana, wait healthy
 #   down [--volumes]      Stop the stack (pass --volumes to drop data)
-#   profile A|B|C|D       Write profile limits into .env (then: up -d --force-recreate gateway)
+#   profile A|B|C|D|E     Write profile limits into .env (then: up -d --force-recreate gateway)
 #   k6 <scenario> [--external]
 #                         Run a k6 scenario; results go to results/<ts>-<scenario>-<sha>/
 #   manifest [dir]        Write/refresh manifest.json for a results dir (default: newest)
@@ -118,7 +118,8 @@ cmd_profile() {
     B) mem=4g; cpus=2; res=2g; heap=70.0 ;;
     C) mem=8g; cpus=2; res=4g; heap=75.0 ;;
     D) mem=8g; cpus=4; res=4g; heap=75.0 ;;
-    *) die "usage: $0 profile A|B|C|D  (heap via MaxRAMPercentage: A=60% B=70% C=75% D=75%; experimental starting points, not production-optimal)" ;;
+    E) mem=8g; cpus=4; res=4g; heap=85.0 ;;
+    *) die "usage: $0 profile A|B|C|D|E  (heap via MaxRAMPercentage: A=60% B=70% C=75% D=75% E=85%; experimental starting points, not production-optimal; E is aggressive)" ;;
   esac
   set_env PROFILE_MEMORY "$mem"
   set_env PROFILE_CPUS "$cpus"
