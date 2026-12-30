@@ -158,6 +158,36 @@ these probes. Raising the ceiling to 12,000/16,000 is **not justified by
 current evidence**: the pool would have to bind before CPU does, and neither
 probe came close. Re-measure before changing the ceiling.
 
+**Measured — Profile G vs G-control (2026-12-30, six alternating paired
+runs):** Three runs per profile at 4 GiB / 2 CPUs / 75% heap (identical 120 s
+ramping-VU shape 100 → 1,000 → 3,000 → 0 VUs), artifacts
+`results/20261230T131427Z-ramp-up-3ed57c5`, `…T131930Z…`, `…T132433Z…`,
+`…T132936Z…`, `…T133439Z…`, `…T133942Z…` (order: G-control, G, G,
+G-control, G, G-control; all at commit `850856a` except the first, `3ed57c5`
+with a dirty tree — the pre-commit profile smoke). Every run completed with
+zero request failures, zero dropped iterations and zero gateway restarts.
+Throughput was indistinguishable — G-control mean 5,650 req/s (range
+5,505–5,810) vs G mean 5,617 req/s (range 5,392–5,911), ranges overlap — and
+p95 means were 263 ms vs 275 ms with overlapping per-run values; n = 3 per
+profile establishes no significant difference in either direction. CPU
+saturated at the 2-core limit in every run while the pool peaked at only
+~1.3–1.5k connections under both ceilings (4,000 / 6,000); pending
+acquisitions stayed ≤ 7 in a single 5 s sample and no acquire timeouts or OOM
+events occurred. Heap peaked below ~0.95 GiB of the 3 GiB maximum and RSS
+below ~1.5 GiB of 4 GiB; direct-buffer gauges export no data, so
+native-memory behaviour at heap-max scale remains unverified. FD peaks were
+~3.9–4.6k of 65,536. The 6,000 ceiling is a cap, not a preallocation: it
+consumed no measured resources and delivered no measurable throughput gain
+under this workload. For a two-node 4 GiB / 2 CPU deployment, G (6,000) is
+the recommended candidate because it matches G-control's performance at no
+measured cost while retaining headroom for higher upstream latency or
+concurrency growth; the nine-origin theoretical aggregate (9 × 6,000 = 54,000)
+fits within `nofile` 65,536 but leaves ~11.5k descriptors for inbound
+connections and overhead, and multi-origin behaviour is unvalidated. Neither
+profile is production-ready: the harness uses a single synthetic origin, 10 ms
+synthetic latency and 256 B payloads, and multi-origin, TLS/ALPN and two-node
+failover testing remain outstanding. k6 v2.4.0 summaries do not export p99.
+
 ## k6 scenarios
 
 Run via `./run.sh k6 <scenario>` (container mode, gateway reached as
