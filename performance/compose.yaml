@@ -1,0 +1,209 @@
+# =============================================================================
+# API Gateway performance-testing environment.
+#
+# INDEPENDENT Compose project (atm-gateway-perf) with its own bridge network.
+# It does NOT touch the production-shaped root compose.yaml, the gateway
+# Dockerfiles, the Maven POMs or any production configuration: the gateway
+# runs the EXISTING atm-gateway:25 image unchanged and every performance-only
+# setting below is passed as an environment override.
+#
+# Usage: see performance/README.md. Quick start:
+#   cd performance && ./run.sh up && ./run.sh k6 smoke
+#
+# TLS: the image bundles a self-signed TEST keystore (classpath:keystore.p12,
+# alias atm-gateway, password changeit - see application.yml defaults). The
+# performance environment relies on it deliberately; no production keystore is
+# mounted and nothing here is security-grade.
+#
+# LIMITATION: upstreams are reached over cleartext HTTP, so outbound HTTP/2 is
+# never negotiated (Reactor Netty does not use h2c). This environment cannot
+# validate TLS ALPN or HTTP/2 upstream behavior.
+# =============================================================================
+
+name: atm-gateway-perf
+
+networks:
+  perf-net:
+    driver: bridge
+
+volumes:
+  prometheus-data:
+  grafana-data:
+
+services:
+  # --- Gateway under test: the existing image, unmodified -------------------
+  gateway:
+    image: ${ATM_GATEWAY_IMAGE:-atm-gateway:25}
+    container_name: atm-gateway-perf
+    ports:
+      # Host access (external k6 mode) bound to localhost ONLY.
+      - "127.0.0.1:${ATM_HTTPS_PORT:-8443}:8443"
+    environment:
+      # JVM: MaxRAMPercentage=50 of the container memory limit gives the
+      # profile table's heaps (2g->1g, 4g->2g, 8g->4g). Exec-form ENTRYPOINT
+      # in the image makes the JVM pick this up as PID 1.
+      JAVA_TOOL_OPTIONS: >-
+        -XX:MaxRAMPercentage=${PROFILE_HEAP_PERCENT:-50.0}
+        -XX:+ExitOnOutOfMemoryError
+
+      # Performance-only metrics opt-ins (both default to false in
+      # Spring Cloud Gateway 5.1.0; verified against the jar metadata).
+      SPRING_CLOUD_GATEWAY_SERVER_WEBFLUX_METRICS_ENABLED: "true"
+      SPRING_CLOUD_GATEWAY_SERVER_WEBFLUX_HTTPCLIENT_POOL_METRICS: "true"
+
+      # Outbound pool: fixed 4000 per origin (matches application default).
+      ATM_POOL_MAX_CONNECTIONS: ${ATM_POOL_MAX_CONNECTIONS:-4000}
+
+      # --- Upstream repoint: EXACT variable names from application.yml -------
+      # All origins point at the simulator. Origin-only URLs (scheme://host:port);
+      # paths live in route.yml. Names verified against
+      # atm-gateway/src/main/resources/application.yml (lines 73-96).
+      ATM_SIP_BASE_URL: http://upstream-simulator:8080
+      ATM_PORTAL_BASE_URL: http://upstream-simulator:8080
+      ATM_HEALTH_BASE_URL: http://upstream-simulator:8080
+      ATM_PROFILER_BASE_URL: http://upstream-simulator:8080
+      ATM_CUSTOMER_BASE_URL: http://upstream-simulator:8080
+      ATM_RAHSAM_BASE_URL: http://upstream-simulator:8080
+      ATM_RAHSAM_COMMAND_BASE_URL: http://upstream-simulator:8080
+      ATM_RAHSAM_LEGACY_BASE_URL: http://upstream-simulator:8080
+      ATM_UPDATE_BASE_URL: http://upstream-simulator:8080
+      ATM_MONITORING_GRPC_BASE_URL: http://upstream-simulator:8080
+      ATM_UI_BASE_URL: http://upstream-simulator:8080
+
+      # TLS: keep the image's bundled TEST keystore defaults (do NOT set
+      # ATM_SSL_* here; application.yml defaults classpath:keystore.p12).
+
+      # Archive relay: safe empty pass-through (same behavior as production
+      # compose with empty credentials); the controller boots but is unused.
+      ATM_ARCHIVE_MODE: ftps
+      ATM_ARCHIVE_FTPS_USER: ""
+      ATM_ARCHIVE_FTPS_PASSWORD: ""
+    ulimits:
+      # Same FD budget reasoning as the production compose: pool (4000) +
+      # inbound connections + ephemeral ports + handles.
+      nofile:
+        soft: 65536
+        hard: 65536
+    deploy:
+      resources:
+        # Profile A default (2 GiB / 2 CPUs / 1 GiB heap). run.sh maps
+        # PROFILE=A|B|C|D onto these; see README "Benchmark profiles".
+        limits:
+          cpus: ${PROFILE_CPUS:-2}
+          memory: ${PROFILE_MEMORY:-2g}
+        reservations:
+          memory: ${PROFILE_MEMORY_RESERVATION:-1g}
+    networks:
+      - perf-net
+    depends_on:
+      upstream-simulator:
+        condition: service_healthy
+    # No healthcheck block on purpose: the image ships a verified HEALTHCHECK
+    # (wget --spider https://localhost:8443/actuator/health) which Compose
+    # inherits, keeping one source of truth.
+
+  # --- Upstream simulator (Go, built from performance/upstream-simulator) ----
+  upstream-simulator:
+    build:
+      context: ./upstream-simulator
+    image: atm-perf-upstream-simulator:local
+    container_name: atm-perf-simulator
+    ports:
+      # Optional direct access for debugging; localhost only.
+      - "127.0.0.1:${SIM_HOST_PORT:-8081}:8080"
+    environment:
+      SIM_BASE_LATENCY_MS: ${SIM_BASE_LATENCY_MS:-10}
+      SIM_LATENCY_JITTER_MS: ${SIM_LATENCY_JITTER_MS:-0}
+      SIM_SEED: ${SIM_SEED:-42}
+      SIM_DETERMINISTIC: ${SIM_DETERMINISTIC:-false}
+      SIM_PAYLOAD_BYTES: ${SIM_PAYLOAD_BYTES:-1024}
+      SIM_STATUS: ${SIM_STATUS:-200}
+      SIM_ERROR_RATE: ${SIM_ERROR_RATE:-0}
+      SIM_ERROR_STATUS: ${SIM_ERROR_STATUS:-500}
+      SIM_ERROR_MODE: ${SIM_ERROR_MODE:-status}
+      SIM_LOG_REQUESTS: ${SIM_LOG_REQUESTS:-false}
+      SIM_MAX_SAMPLES: ${SIM_MAX_SAMPLES:-10000}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 2s
+    networks:
+      - perf-net
+
+  # --- k6 runner (tool service; only started explicitly via `run.sh k6`) ----
+  # profiles: ["tools"] keeps it out of plain `compose up`. run.sh invokes it
+  # with `docker compose run --rm k6 ...` on the same bridge network, so the
+  # gateway is reached as https://gateway:8443 (no host port hop).
+  k6:
+    image: ${K6_IMAGE:-grafana/k6:latest}
+    profiles: ["tools"]
+    volumes:
+      - ./k6:/k6:ro
+      - ./results:/results
+    environment:
+      K6_URL: https://gateway:8443
+      K6_INSECURE_SKIP_TLS_VERIFY: "true"
+      # Empty values fall back to script defaults (k6/lib/config.js treats ""
+      # as unset); set them in .env or the shell to override a run.
+      K6_ROUTE: ${K6_ROUTE:-}
+      K6_METHOD: ${K6_METHOD:-}
+      K6_EXPECTED_STATUS: ${K6_EXPECTED_STATUS:-}
+      K6_PAYLOAD_BYTES: ${K6_PAYLOAD_BYTES:-}
+      K6_VUS: ${K6_VUS:-}
+      K6_ITERATIONS: ${K6_ITERATIONS:-}
+      K6_RATE: ${K6_RATE:-}
+      K6_DURATION: ${K6_DURATION:-}
+      K6_PREALLOCATED_VUS: ${K6_PREALLOCATED_VUS:-}
+      K6_MAX_VUS: ${K6_MAX_VUS:-}
+      K6_THRESHOLD_P95_MS: ${K6_THRESHOLD_P95_MS:-}
+      K6_THRESHOLD_FAIL_RATE: ${K6_THRESHOLD_FAIL_RATE:-}
+      K6_EXECUTOR: ${K6_EXECUTOR:-}
+      K6_RAMP_STAGES: ${K6_RAMP_STAGES:-}
+      K6_SPIKE_STAGES: ${K6_SPIKE_STAGES:-}
+      K6_STRESS_STAGES: ${K6_STRESS_STAGES:-}
+    entrypoint: ["k6"]
+    networks:
+      - perf-net
+
+  # --- Prometheus: scrapes gateway actuator over HTTPS + simulator ----------
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:latest}
+    container_name: atm-perf-prometheus
+    ports:
+      - "127.0.0.1:${PROM_HOST_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROM_RETENTION:-6h}
+      - --web.enable-lifecycle
+    networks:
+      - perf-net
+    depends_on:
+      - gateway
+      - upstream-simulator
+
+  # --- Grafana: provisioned datasource + dashboard ---------------------------
+  grafana:
+    image: ${GRAFANA_IMAGE:-grafana/grafana:latest}
+    container_name: atm-perf-grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_LOG_LEVEL: warn
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-data:/var/lib/grafana
+    networks:
+      - perf-net
+    depends_on:
+      - prometheus

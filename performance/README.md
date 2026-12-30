@@ -1,0 +1,203 @@
+# API Gateway Performance-Testing Environment
+
+Self-contained benchmarking harness for the ATM gateway. It runs an
+**independent** Compose stack (`atm-gateway-perf`) that reuses the existing
+runtime image `atm-gateway:25` **unchanged** — every performance-only setting
+is passed as an environment override. The production-shaped root
+`compose.yaml`, gateway Dockerfiles, POMs, Java sources and production config
+are never touched.
+
+```
+┌────────────┐   HTTPS (self-signed TEST keystore)   ┌──────────────────────┐
+│  k6 load   │ ─────────────────────────────────────▶ │ atm-gateway:25       │
+│  generator │ ◀───────────────────────────────────── │ (image unmodified)   │
+└────────────┘        results/<ts>-<scenario>-<sha>/  └──────────┬───────────┘
+                                                                 │ cleartext HTTP
+                                                                 ▼
+┌────────────┐  scrape /actuator/prometheus (HTTPS)  ┌──────────────────────┐
+│ Prometheus │ ◀───────────────────────────────────── │ upstream-simulator    │
+│  (1s)      │ ─────────────────────────────────────▶ │ (Go; latency/error    │
+└─────┬──────┘                                       │  injection, /metrics) │
+      ▼                                              └──────────────────────┘
+┌────────────┐
+│  Grafana   │  provisioned dashboard: atm-gateway-perf
+└────────────┘
+```
+
+## Prerequisites
+
+- Docker with Compose v2; the `atm-gateway:25` image present locally
+  (build it from the repo root as usual — this environment does not build it).
+- `curl` and `jq` recommended (`jq` is used by `run.sh stats/check/manifest`;
+  a python3 fallback exists for the manifest).
+- k6 **inside a container** by default (`grafana/k6:latest`, verified locally
+  as v2.4.0). Host k6 is optional (`run.sh k6 <scenario> --external`).
+- No host Go toolchain needed: simulator tests run inside the image build.
+
+## Quick start
+
+```bash
+cd performance
+./run.sh build          # build the Go upstream-simulator image
+./run.sh up             # start gateway + simulator + prometheus + grafana
+./run.sh check          # verify health, actuator, scrape targets, metrics
+./run.sh k6 smoke       # single-request correctness check
+```
+
+Endpoints (all bound to 127.0.0.1):
+
+| Component  | URL                                          | Credentials |
+|------------|----------------------------------------------|-------------|
+| Gateway    | `https://127.0.0.1:8443` (`ATM_HTTPS_PORT`) | —           |
+| Prometheus | `http://127.0.0.1:9090` (`PROM_HOST_PORT`)  | —           |
+| Grafana    | `http://127.0.0.1:3000` (`GRAFANA_HOST_PORT`) | admin/admin |
+| Simulator  | `http://127.0.0.1:8081` (`SIM_HOST_PORT`)   | —           |
+
+Tear down with `./run.sh down` (add `--volumes` to drop Prometheus/Grafana
+data).
+
+## Configuration
+
+Copy `.env.example` to `.env` (git-ignored) and adjust. Everything has a
+working default, so the stack runs without a `.env` file. Key knobs:
+
+- `ATM_GATEWAY_IMAGE` — runtime image (default `atm-gateway:25`).
+- `SIM_*` — simulator behavior: base latency, jitter, seed, deterministic
+  mode, payload size, status/error injection (`SIM_ERROR_RATE`,
+  `SIM_ERROR_MODE=status|drop`).
+- `K6_*` — load levels, route, thresholds (see below).
+- `PROMETHEUS_IMAGE` / `GRAFANA_IMAGE` / `K6_IMAGE` — tool image pins.
+
+## Benchmark profiles
+
+Heap is always 50% of the memory limit (`-XX:MaxRAMPercentage` via
+`JAVA_TOOL_OPTIONS`; profile D doubles CPU).
+
+| Profile | Memory limit | CPUs | Heap   | Reservation |
+|---------|-------------|------|--------|-------------|
+| A       | 2 GiB       | 2    | 1 GiB  | 1 GiB       |
+| B       | 4 GiB       | 2    | 2 GiB  | 2 GiB       |
+| C       | 8 GiB       | 2    | 4 GiB  | 4 GiB       |
+| D       | 8 GiB       | 4    | 4 GiB  | 4 GiB       |
+
+```bash
+./run.sh profile C
+docker compose -f compose.yaml up -d --force-recreate gateway
+```
+
+The outbound connection pool is fixed at 4000 per origin
+(`ATM_POOL_MAX_CONNECTIONS`, matching the application default) for all
+profiles. The 16-run pool matrix is deferred by design.
+
+## k6 scenarios
+
+Run via `./run.sh k6 <scenario>` (container mode, gateway reached as
+`https://gateway:8443` inside the compose network) or `--external` with host
+k6 against `https://127.0.0.1:8443`.
+
+| Scenario   | Executor                     | Default shape                          | Purpose |
+|------------|------------------------------|----------------------------------------|---------|
+| smoke      | 1 VU, 1 iteration            | —                                      | correctness |
+| baseline   | fixed VUs (2), 1m            | —                                      | reference numbers |
+| ramp-up    | ramping-arrival-rate         | 30s@50 → 30s@200 → 30s@0 rps           | find the knee |
+| sustained  | constant-arrival-rate        | 50 rps for 5m                          | stability |
+| spike      | ramping-arrival-rate         | 10 → 500 → 10 rps bursts               | burst behavior |
+| stress     | ramping-arrival-rate         | 200 → 1000 rps in 200 rps steps        | breaking point |
+
+TLS verification is skipped with the k6 CLI flag `--insecure-skip-tls-verify`
+(scoped to this environment's bundled TEST keystore; the per-request param
+alone is ignored by k6 v2.x). Result files are written as the invoking user
+(`compose run -u`).
+
+Override per run via `.env` or shell env (all optional): `K6_ROUTE`,
+`K6_METHOD`, `K6_RATE`, `K6_DURATION`, `K6_VUS`, `K6_PAYLOAD_BYTES`,
+`K6_EXPECTED_STATUS`, `K6_THRESHOLD_P95_MS`, `K6_THRESHOLD_FAIL_RATE`,
+`K6_RAMP_STAGES`, `K6_SPIKE_STAGES`, `K6_STRESS_STAGES`, `K6_EXECUTOR`.
+Example: `K6_RATE=200 K6_DURATION=10m ./run.sh k6 sustained`.
+
+**Stress and any sustained/high-rate runs require explicit owner
+authorization** — they are not part of the default verification flow.
+
+Routes exercised by default: `/webatm/post-service` (POST). Other routable
+paths (see `atm-gateway/src/main/resources/route.yml`) can be targeted with
+`K6_ROUTE`; the simulator answers every path.
+
+## Results and run manifests
+
+Every `run.sh k6` invocation writes to `results/<UTC-ts>-<scenario>-<gitsha>/`:
+
+- `summary.json` — k6 summary export (latency percentiles, RPS, checks).
+- `k6.log` — full k6 output.
+- `manifest.json` — reproducibility record: git SHA/branch/dirty, image refs
+  and IDs (gateway, simulator, k6, Prometheus, Grafana), tool versions,
+  profile limits, pool size, simulator config, k6 overrides, host CPU/RAM and
+  Docker version.
+
+`results/*` is git-ignored (only `results/.gitkeep` is tracked). Refresh a
+manifest with `./run.sh manifest [dir]`. Simulator-side percentiles:
+`./run.sh stats` (reservoir sample, `/__sim/stats`).
+
+## Observability
+
+- **Metrics opt-ins**: `SPRING_CLOUD_GATEWAY_SERVER_WEBFLUX_METRICS_ENABLED`
+  and `..._HTTPCLIENT_POOL_METRICS` default to `false` in Spring Cloud
+  Gateway 5.1.0; compose.yaml enables both.
+- **Gateway timer**: `spring.cloud.gateway.requests` → Prometheus
+  `spring_cloud_gateway_requests_seconds_*` (tags: routeId, routeUri, status,
+  outcome, exception).
+- **Pool gauges** (six registered in Reactor Netty): total / active / idle /
+  max / max.pending / pending connections →
+  `reactor_netty_connection_provider_*`. Note: pools are created lazily per
+  origin, so these gauges only appear **after the first routed request** —
+  run a smoke before judging "missing metrics".
+- **Prometheus** scrapes every 1s; retention 6h (`PROM_RETENTION`). The
+  `insecure_skip_verify: true` TLS setting is scoped to this test stack and
+  the image's bundled TEST keystore only.
+- **Grafana** dashboard `ATM Gateway - Performance` is provisioned
+  automatically (folder *Performance*): request rate by route/status, p50/95/99
+  latency, 5xx rate, pool connections, JVM heap, GC pauses, CPU, simulator
+  throughput/latency. A `routeId` template variable filters all gateway panels.
+
+## Simulator
+
+`upstream-simulator/` is a stdlib-only Go service:
+
+- Answers **every** path the gateway routes to (catch-all `/`), with
+  configurable latency, payload size, status and error injection.
+- `/healthz`, `/metrics` (Prometheus), `/__sim/stats` (JSON percentiles),
+  `/__sim/reset`.
+- Echoes/generates `X-Correlation-ID` so k6, gateway and simulator
+  observations can be tied to one request.
+- `SIM_DETERMINISTIC=true` fixes latency and uses a periodic error schedule —
+  fully reproducible runs.
+- Tests: `docker compose -f compose.yaml build upstream-simulator` runs
+  `go vet`-clean tests inside the build stage (no host Go needed).
+
+## Known limitations
+
+1. **No HTTP/2 / TLS-ALPN testing**: upstreams are reached over cleartext
+   HTTP (Reactor Netty does not negotiate h2c), so outbound HTTP/2 behavior
+   cannot be validated here. Gateway ingress is HTTPS with the bundled
+   self-signed TEST certificate — nothing in this environment is
+   security-grade.
+2. **Lazy pool metrics**: connection-pool gauges appear only after first
+   traffic per origin.
+3. **Single-node harness**: results are host-specific; record the manifest
+   with every run and compare manifests, not just numbers.
+4. **Image pins**: `grafana/k6:v2.4.0` and `prom/prometheus:v3.17.0` tags
+   could not be resolved through the local registry mirror, so defaults use
+   `latest`; verified versions/digests are recorded per run in
+   `manifest.json`.
+
+## Verification checklist (first run)
+
+```bash
+./run.sh build && ./run.sh up
+./run.sh check                 # containers healthy, actuator up, targets UP
+./run.sh k6 smoke              # 1/1 checks pass; results dir created
+./run.sh check                 # now gateway + pool metrics should be present
+./run.sh stats                 # simulator saw the request
+```
+
+From here, calibrate load gradually (baseline → ramp-up) before any sustained
+or stress run, and always record `manifest.json` alongside results.

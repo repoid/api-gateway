@@ -1,0 +1,10 @@
+# Generated benchmark results must never be committed.
+results/*
+!results/.gitkeep
+
+# Local overrides / secrets.
+.env
+
+# Prometheus/Grafana local state (named volumes are used, but be safe).
+prometheus-data/
+grafana-data/
