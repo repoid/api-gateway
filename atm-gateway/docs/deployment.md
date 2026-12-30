@@ -171,9 +171,12 @@ Consequences:
   *heap* OOMs, which is why both the heap percentage and the container limit must be
   sized together.
 - Netty (Spring Cloud Gateway's server and client) uses **direct buffers** for I/O —
-  part of native memory, not heap. A 4000-connection pool plus concurrent terminal
-  connections consumes direct memory that `MaxRAMPercentage` does not cover. This is
-  the main reason the heap must stay well below the container limit (50 %, not 90 %).
+  part of native memory, not heap. How much direct memory a pool consumes depends on
+  the connection count, the protocol in use (HTTP/1.1 framing vs HTTP/2 streams),
+  buffer configuration, and the traffic pattern — there is no fixed per-connection
+  figure to plan from; measure it (§ Benchmarking: record native memory and
+  container RSS alongside heap-used). This is the main reason the heap must stay well
+  below the container limit (50 %, not 90 %).
 - Page cache from file I/O (logs, keystore) is charged to the cgroup but evictable;
   it rarely causes OOM-kill by itself.
 
@@ -252,8 +255,11 @@ How to read the table:
   connection pools) — plus concurrent inbound terminal connections, ephemeral ports,
   and keystore/log/SBOM handles. The theoretical worst case with the shipped-default
   origin count is ~36 000 outbound FDs (only if every pool saturates simultaneously —
-  the upstreams would fail long before); 65536 leaves ~1.8× that figure. Plan from
-  *observed* peak FD count (§ Adjusting resources), and recompute whenever
+  the upstreams would fail long before). That ceiling consumes ~55 % of the 65536
+  limit, leaving ~29 500 FDs for everything else — arithmetic, not a validated
+  headroom claim. Plan from the *observed* peak FD count using the documented policy
+  `nofile ≥ observed peak + ≥ 25 % margin` (a **planning policy**, not a library or
+  kernel requirement — § Adjusting resources step 6), and recompute whenever
   `ATM_POOL_MAX_CONNECTIONS` or the number of distinct origins changes. Verified
   inside the container (`ulimit -n` → 65536). If `dmesg`/logs ever show
   `Too many open files`, raise both values together.
@@ -336,10 +342,13 @@ verified against the deployed jars' bytecode, not recalled from documentation.
   is therefore **per host:port, not global**.
 - Reactor Netty supports per-host overrides (`ConnectionProvider.Builder.forRemoteHost`),
   but Spring Cloud Gateway does not expose them — every pool gets the same 4000.
-- The library's own default (`max(8, availableProcessors) × 2` = **16** at the 2-CPU
-  limit) is overridden by the application's explicit `max-connections: 4000`. If the
-  pool block were ever removed from `application.yml`, per-host capacity would
-  silently collapse to 16.
+- The library's own default in Reactor Netty **1.4.0**
+  (`max(8, availableProcessors) × 2` = **16** at the 2-CPU limit; verified in the
+  `ConnectionProvider.DEFAULT_POOL_MAX_CONNECTIONS` static initializer) is overridden
+  by the application's explicit `max-connections: 4000`. If the pool block were ever
+  removed from `application.yml`, per-host capacity would silently collapse to 16.
+  This and the other library defaults quoted below are **version-specific to
+  1.4.0** — re-verify against the shipped jars if the stack changes.
 
 ### Capacity arithmetic (configuration math, not measured capacity)
 
@@ -376,26 +385,65 @@ and one 4000 budget.
 
 ### Saturation behaviour: unbounded pending queue + 5 s timeout
 
-- Spring Cloud Gateway explicitly sets the pending-acquire queue to **unlimited**
-  (`pendingAcquireMaxCount(-1)`; Reactor Netty treats a negative cap as unbounded —
-  its own HTTP/2 provider applies the same convention). Left unspecified, Reactor
-  Netty would default the queue to 2 × max-connections (8000 per host).
+- Spring Cloud Gateway builds its fixed pool with `pendingAcquireMaxCount(-1)` —
+  an **unbounded** pending-acquire queue (verified in the `HttpClientFactory` FIXED
+  branch; Reactor Netty maps a negative cap to `Integer.MAX_VALUE` in
+  `AbstractPool.getMaxPendingAcquireSize()`). Left unspecified, Reactor Netty
+  **1.4.0** would default the queue to 2 × max-connections (8000 per host) —
+  a version-specific default.
 - Consequence: when a host's 4000 connections are busy, further requests **queue
   rather than fail immediately**, for up to `acquire-timeout` — **5000 ms** in this
   application (Spring Cloud Gateway maps `pool.acquire-timeout` to Reactor Netty's
-  pending-acquire timeout; the library default is 45 000 ms). After 5 s the request
-  fails with a pool-acquire timeout error and is **not replayed** (zero-retry rule).
-- Observable saturation signals: **latency approaching 5 s** on affected routes, then
-  errors. Watch per-upstream p95/p99 in § Benchmarking workload 2.
+  pending-acquire timeout; the 1.4.0 library default is 45 000 ms). After 5 s the
+  request fails with a pool-acquire timeout error and is **not replayed**
+  (zero-retry rule).
+- **The timeout bounds how long a request waits, not how long the queue grows.**
+  Under sustained overload (e.g. an upstream stops accepting connections) requests
+  keep arriving and each waits up to 5 s; with no queue cap the backlog can
+  accumulate while the 5 s window drains it. Queued requests still hold their
+  resources (request objects, buffers, the inbound connection), so a growing queue
+  costs memory and raises tail latency for every route in the process. And growing
+  the pool does not fix an upstream that is itself saturated — it only moves where
+  requests wait.
+- **Latency approaching 5 s is not proof of pool saturation.** Route latency also
+  includes upstream processing and network time, so a slow upstream produces the
+  same signal. Diagnose with the pool metrics instead (§ Pool metrics):
+  - `reactor.netty.connection.provider.pending.connections` — requests waiting for
+    a connection. Non-zero and growing while `...active.connections` sits at
+    `...max.connections` indicates the pool is the bottleneck.
+  - `...idle.connections` / `...total.connections` — headroom check; a high pending
+    count with idle headroom would point elsewhere.
+  - Pool-acquire timeout errors in the logs **without** queue growth point at the
+    upstream, not the pool; correlate with per-route p95/p99 (§ Benchmarking
+    workload 2).
 
-### HTTP/2 changes the per-connection math
+### HTTP/2: which origins can actually use it
 
-`server.http2.enabled: true` makes the gateway's outbound client negotiate
-`HTTP/1.1, H2` (ALPN). For upstreams that speak h2:
+`server.http2.enabled: true` in `application.yml` does two things. On the **server**
+side it enables HTTP/2 on the inbound TLS listener. On the **client** side, Spring
+Cloud Gateway's `HttpClientFactory` reads the same property and, when it is true,
+applies `client.protocol(HttpProtocol.HTTP11, HttpProtocol.H2)` to the outbound
+`HttpClient` (verified in bytecode). Which protocol an outbound connection actually
+uses is then decided per URI scheme (Reactor Netty's `MonoHttpConnect`):
 
-- One connection carries **many concurrent streams** (Reactor Netty's
-  `Http2ConnectionProvider`/`Http2Pool`), so the 4000-per-host cap counts h2
-  *connections*, while effective request concurrency can be far higher.
+- **TLS origins (`https://...`)** — the connection offers ALPN protocols
+  `[h2, http/1.1]` and the upstream server decides. If it selects h2, that
+  connection carries **many concurrent streams** instead of one request at a time.
+  Runtime negotiation was **not observed** in this reference (no test upstream with
+  known ALPN behaviour) — treat the negotiated protocol as a property of the
+  upstream server, not of gateway configuration.
+- **Cleartext origins (`http://...`)** — HTTP/2 is **not** used. Spring Cloud
+  Gateway does not configure `H2C` (cleartext HTTP/2), and Reactor Netty removes
+  the `H2` protocol for non-TLS connections, falling back to HTTP/1.1. Most
+  configured upstreams (SIP, Portal, Profiler, customer, Rahsam, monitoring gRPC)
+  are cleartext with the shipped defaults.
+
+When an origin does negotiate h2:
+
+- The 4000-per-host cap counts h2 **connections**, while effective request
+  concurrency can be far higher. Reactor Netty routes these connections through
+  its `Http2ConnectionProvider`, which copies `maxConnections()` from the shared
+  pool spec and applies the same unbounded pending-acquire convention (−1).
 - The per-connection stream ceiling is the upstream's
   `SETTINGS_MAX_CONCURRENT_STREAMS` — not controllable from gateway configuration.
 - HTTP/1.1-only upstreams keep the one-connection-per-in-flight-request model.
@@ -405,20 +453,31 @@ and one 4000 budget.
 - Every pooled connection holds one FD. Worst case:
   `4000 × distinct origins + inbound terminal connections + overhead`.
 - With the shipped-default example (9 origins): ~36 000 outbound FDs worst case —
-  inside the 65536 `nofile` limit but with only ~1.8× headroom. **Recompute `nofile`
-  whenever `ATM_POOL_MAX_CONNECTIONS` or the origin count changes**
-  (§ CPU and file-descriptor configuration).
-- Each connection also costs direct-buffer/native memory (§ Heap vs. native memory) —
-  pool growth is a native-memory decision as much as an FD one.
+  that consumes ~55 % of the 65536 `nofile` limit and leaves ~29 500 FDs for
+  inbound terminal connections, ephemeral ports, and keystore/log handles. This is
+  **arithmetic ceiling, not validated headroom**. **Recompute `nofile` whenever
+  `ATM_POOL_MAX_CONNECTIONS` or the origin count changes** (§ CPU and
+  file-descriptor configuration).
+- Each connection also costs direct-buffer/native memory (§ Heap vs. native memory)
+  whose size depends on the protocol, buffer configuration, and workload — there is
+  no fixed per-connection figure. Pool growth is a native-memory decision as much as
+  an FD one: measure RSS/native growth against connection count during the soak
+  (§ Benchmarking workload 7).
 
 ### Pool metrics (off by default)
 
 `pool.metrics` defaults to `false`, so no pool gauges are exported. Setting
 `spring.cloud.gateway.server.webflux.httpclient.pool.metrics: true` (an application
 configuration change — decide after measuring, not part of this reference) switches
-on Reactor Netty's Micrometer pool metrics: per-pool gauges for acquired, allocated,
-idle, and pending-acquire connection counts. These are the measurements the capacity
-procedure below needs to size `ATM_POOL_MAX_CONNECTIONS` from observed usage.
+on Reactor Netty's Micrometer pool metrics. The 1.4.0 registrar exports **six
+gauges per pool**, tagged by pool name and remote address
+(`reactor.netty.connection.provider.*`): `total.connections`,
+`active.connections`, `idle.connections`, `max.connections`,
+`max.pending.connections`, and `pending.connections`. These are the measurements
+the capacity procedure below needs to size `ATM_POOL_MAX_CONNECTIONS` from
+observed usage. (The meter enum also defines `pending.connections.time` and
+`connections.lifetime` timers, but the Micrometer registrar does not register
+them.)
 
 ### Capacity tuning procedure
 
@@ -426,21 +485,25 @@ Configuration math sets the ceiling; observed usage sets the required value. Run
 against the § Benchmarking workloads, one knob at a time:
 
 1. **Measure per-origin usage** — enable `pool.metrics: true` in the load-test
-   environment; record acquired/allocated/idle/pending-acquire counts per pool during
-   workload 2 (concurrent upstream requests) and workload 6 (sustained throughput).
+   environment; record the six per-pool gauges (§ Pool metrics) — total/active/idle/
+   max/max-pending/pending connections — during workload 2 (concurrent upstream
+   requests) and workload 6 (sustained throughput).
 2. **Size the pool** — set `ATM_POOL_MAX_CONNECTIONS` ≥ observed peak concurrent
    connections *per origin* × safety factor (start at 1.5–2×). The value applies to
    every origin equally (no per-host overrides via Spring Cloud Gateway).
 3. **Recompute FDs** — from *observed* peak FD count, not the theoretical ceiling:
-   `nofile` ≥ observed peak × ≥ 4 (§ Adjusting resources, step 6). If observed
-   outbound FD usage approaches half the limit, raise `nofile` before it binds.
+   `nofile` ≥ observed peak + ≥ 25 % planning margin (§ Adjusting resources, step
+   6). If observed outbound FD usage approaches half the limit, raise `nofile`
+   before it binds.
 4. **Re-check native memory** — each connection adds direct buffers; confirm RSS
    headroom at the chosen container limit (§ Memory sizing scenarios) and re-run the
    soak (workload 7).
-5. **Watch the saturation signal** — p95/p99 latency approaching the 5 s
-   `acquire-timeout` on a route means that origin's pool is the bottleneck: raise the
-   pool if FD/native headroom exists, or treat the upstream's own connection limit as
-   the real constraint.
+5. **Watch the saturation signal** — latency approaching the 5 s `acquire-timeout`
+   alone is **not** proof of pool saturation (a slow upstream looks the same).
+   Confirm with the pool gauges (§ Saturation behaviour): `pending.connections`
+   growing while `active.connections` sits at `max.connections` means the pool is
+   the bottleneck — raise it if FD/native headroom exists, or treat the upstream's
+   own connection limit as the real constraint.
 
 ## Graceful shutdown
 
@@ -644,9 +707,12 @@ Decision procedure (one knob-pair at a time, re-running the relevant workload):
    value applies **per distinct upstream origin**, so raising it raises the aggregate
    ceiling by `(new value − 4000) × origin count`: re-check `nofile` (§ CPU and
    file-descriptor configuration) and native/RSS headroom after. Saturation shows up
-   first as latency approaching the 5 s `acquire-timeout` on affected routes, then
-   pool-acquire-timeout errors.
-6. **`nofile`** — recompute from peak FD count (workloads 1, 2, 4) with ≥ 4× headroom.
+   as `pending.connections` growth and pool-acquire-timeout errors — latency alone
+   is not evidence (§ Outbound connection pools → Saturation behaviour).
+6. **`nofile`** — recompute from *observed* peak FD count (workloads 1, 2, 4) using
+   the planning policy `nofile ≥ observed peak + ≥ 25 % margin`. This is a documented
+   planning policy chosen for this reference, not a requirement of Reactor Netty,
+   Spring, or the kernel; tighten or loosen it only with measured evidence.
 7. **Stop grace period** — keep 75 s unless the measured drain under load exceeds it
    (it should not: 65 s is the application cap).
 
@@ -673,11 +739,13 @@ every number remains **provisional**.
   driver settings of the installed Docker engine; no special kernel configuration
   (including ZRAM) is assumed or required.
 - **Pool semantics verified from the deployed jars**: the per-host pooling,
-  unbounded-pending-queue + 5 s timeout, HTTP/2 multiplexing, and 4000-per-origin
-  behaviour described in § Outbound connection pools were read from the actual
+  unbounded-pending-queue + 5 s timeout, the cleartext-vs-TLS HTTP/2 protocol
+  selection, and the 4000-per-origin behaviour described in § Outbound connection
+  pools were read from the actual
   `spring-cloud-gateway-server-webflux-5.1.0` / `reactor-netty-*-1.4.0` bytecode in
   `atm-gateway:25` (not from documentation recall); the capacity numbers themselves
-  remain unvalidated pending § Benchmarking.
+  remain unvalidated pending § Benchmarking. Actual ALPN negotiation with real
+  upstreams was not observed (no test upstream) — see § HTTP/2.
 - **Validation performed for this reference** (all on the committed image, this
   host): `docker compose config` resolution; fail-fast on missing required
   variables; container start → `healthy` via the inherited image health check;
