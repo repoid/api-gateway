@@ -54,9 +54,12 @@ services:
       SPRING_CLOUD_GATEWAY_SERVER_WEBFLUX_HTTPCLIENT_POOL_METRICS: "true"
 
       # Outbound pool size PER remote host:port (not global). Profiles A-E use
-      # 4000 (application default); Profile F uses 10000. The dev routing
-      # config has nine distinct origins, so F's theoretical aggregate is
-      # 9 x 10,000 = 90,000 connections - beyond the nofile ulimit below.
+      # 4000 (application default); Profile F uses 10000. NOTE: in this
+      # harness every upstream URL below points at ONE simulator origin, so
+      # the gateway holds a single pool and this value IS the total outbound
+      # ceiling. (A real deployment with nine distinct origins would get nine
+      # pools and a 9 x 10,000 = 90,000 theoretical aggregate - beyond the
+      # nofile ulimit below; see README "Benchmark profiles".)
       # Pool acquire timeout is the application default (5000 ms,
       # application.yml; not overridden here).
       ATM_POOL_MAX_CONNECTIONS: ${ATM_POOL_MAX_CONNECTIONS:-4000}
@@ -87,10 +90,13 @@ services:
       ATM_ARCHIVE_FTPS_PASSWORD: ""
     ulimits:
       # Same FD budget reasoning as the production compose: pool (4000) +
-      # inbound connections + ephemeral ports + handles. NOTE: Profile F's
-      # 10,000-per-origin pool does NOT raise this limit; nine origins would
-      # theoretically need 90,000 FDs. Do not treat F as validated at that
-      # aggregate - see README "Benchmark profiles".
+      # inbound connections + ephemeral ports + handles. In this harness the
+      # outbound pool is a SINGLE origin (all ATM_*_BASE_URL -> simulator), so
+      # even Profile F's 10,000 fits with room to spare. A nine-origin
+      # deployment at 10,000 per origin would theoretically need 90,000 FDs -
+      # beyond this limit; do not treat F as validated at that aggregate
+      # (see README "Benchmark profiles"). That 90,000 figure does NOT apply
+      # to the performance harness itself.
       nofile:
         soft: 65536
         hard: 65536

@@ -94,7 +94,8 @@ is safe under heavy workloads has not been established.
 
 Profile F is the **aggressive maximum-performance experimental profile**: the
 same 8 GiB / 4 CPU limits as D and E, 90% heap (~7.2 GiB), and a
-10,000-connection outbound pool (`ATM_POOL_MAX_CONNECTIONS=10000`). Pool
+10,000-connection outbound pool per origin (`ATM_POOL_MAX_CONNECTIONS=10000`;
+in this harness all upstreams are one origin, so it is the total pool). Pool
 acquire timeout remains the application default of 5000 ms
 (`application.yml`; not overridden). **Starting F successfully does not make
 it safe** — whether it works well under load must be measured.
@@ -105,28 +106,41 @@ docker compose -f compose.yaml up -d --force-recreate gateway
 ```
 
 The outbound connection pool size is **per remote host:port, not global**.
-Profiles A–E use 4000 per origin (the application default). The development
-routing configuration has **nine distinct upstream origins**, so Profile F's
-10,000 per origin means a theoretical aggregate of 9 × 10,000 = **90,000
-connections**. The container's `nofile` ulimit is **65,536**: 90,000
-simultaneous connections are **not** supported and must not be claimed. F
-raises the per-origin ceiling so pool saturation, pending acquisitions and
-acquire timeouts can be observed under load; the aggregate FD budget remains
-the hard constraint. `./run.sh profile <X>` also rewrites
+In this performance harness, `compose.yaml` maps **every** upstream URL
+(`ATM_*_BASE_URL`) to a single simulator origin (`http://upstream-simulator:8080`),
+so the gateway holds **one** pool: Profiles A–E cap it at 4,000 and Profile F
+at 10,000 — that value is the harness's total outbound ceiling. F raises the
+per-origin ceiling so pool saturation, pending acquisitions and acquire
+timeouts can be observed under load. `./run.sh profile <X>` also rewrites
 `ATM_POOL_MAX_CONNECTIONS` (4000 for A–E, 10000 for F), so switching profiles
 never leaks the previous pool size. The 16-run pool matrix is deferred by
 design.
 
+**Application deployment (not this harness):** production/dev routing can
+define up to nine distinct upstream origins, and each origin gets its own
+pool. A nine-origin deployment at 10,000 per origin would mean a theoretical
+aggregate of 9 × 10,000 = **90,000 connections**, which exceeds the
+container's **65,536** `nofile` ulimit and is **not** supported. Do not apply
+that 90,000 figure to the performance harness — the harness has one origin.
+
 **Measured (2026-12-30, `ramping-vus` probes against the dev routing):** the
-per-origin pool ceiling is not the binding constraint at realistic load. At
-3,000 VUs (~13k req/s) the pool peaked around 2.2k connections with zero
-pending acquisitions and zero failures under both D (4,000) and F (10,000);
-D and F were statistically indistinguishable (p95 220 ms vs 217 ms). At
-6,000 VUs under D the gateway saturated its 4-CPU allocation and k6 logged
-0.11% client-side 60 s timeouts — yet the pool still peaked below 2.2k with
-pending acquisitions confined to a single 5 s sample. Raising the ceiling to
-12,000/16,000 is therefore **not justified by current evidence**: the pool
-would have to bind before CPU or the aggregate FD budget does, and neither
+per-origin pool ceiling is not the binding constraint at realistic load.
+Three paired runs of Profile D and Profile F at 3,000 VUs (identical shape:
+100 → 1,000 → 3,000 → 0 VUs over 120 s) each completed with zero request
+failures and zero gateway restarts. Throughput and latency were
+indistinguishable between profiles — D mean 11,851 req/s / p95 214 ms vs F
+mean 11,769 req/s / p95 218 ms, differences well inside run-to-run variance
+(n = 3 per profile). CPU saturated at the 4-core limit in every run, while
+the pool peaked at only ~1.9–2.1k connections under both profiles (caps
+4,000 / 10,000), pending acquisitions stayed transient (≤ 21 in a single 5 s
+sample) and file descriptors peaked near 5.2k of 65,536. Under the 6,000-VU
+stress shape (2,000 → 6,000 → 0) both profiles became CPU-bound with ~0.1%
+client-side 60 s timeouts (D: 0.11%, F: 0.09%) and no gateway-side
+pool/acquire/OOM errors; the pool peaked at ~2.3k under F. Heap usage peaked
+below 1 GiB of the 6.4–7.2 GiB maxima in all tested profiles, so neither the
+90% heap setting nor native memory behaviour at heap-max scale is verified by
+these probes. Raising the ceiling to 12,000/16,000 is **not justified by
+current evidence**: the pool would have to bind before CPU does, and neither
 probe came close. Re-measure before changing the ceiling.
 
 ## k6 scenarios

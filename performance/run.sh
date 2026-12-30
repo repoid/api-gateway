@@ -120,9 +120,10 @@ cmd_profile() {
     D) mem=8g; cpus=4; res=4g; heap=75.0; pool=4000 ;;
     E) mem=8g; cpus=4; res=4g; heap=85.0; pool=4000 ;;
     # F: aggressive maximum-performance experiment. Same limits as D/E with
-    # 90% heap, plus a 10,000-connection pool PER remote host:port (the dev
-    # routing config has nine origins -> theoretical 90,000 aggregate, beyond
-    # the container's 65,536 nofile ulimit; see README "Benchmark profiles").
+    # 90% heap, plus a 10,000-connection pool PER remote host:port. In the
+    # performance harness all upstreams map to ONE simulator origin, so this
+    # is the total outbound ceiling (a nine-origin deployment would multiply
+    # it — see README "Benchmark profiles").
     # Pool acquire timeout stays at the application default (5000 ms).
     F) mem=8g; cpus=4; res=4g; heap=90.0; pool=10000 ;;
     *) die "usage: $0 profile A|B|C|D|E|F  (heap via MaxRAMPercentage: A=60% B=70% C=75% D=75% E=85% F=90%; experimental starting points, not production-optimal; E and F are aggressive)" ;;
