@@ -129,6 +129,51 @@ cmd_profile() {
   echo "Apply with: ${COMPOSE[*]} up -d --force-recreate gateway"
 }
 
+# --- effective workload configuration -----------------------------------------
+# Script-level workload defaults, mirrored 1:1 from k6/scripts/*.js and
+# k6/lib/config.js. This is the single bash-side source of truth used by
+# write_manifest so the manifest records the EFFECTIVE workload (env override
+# or script default) instead of empty/null values. tests/manifest_test.sh
+# cross-checks these values against the k6 scripts to catch drift.
+workload_defaults() { # workload_defaults <scenario> -> "key=value" lines
+  case "$1" in
+    smoke)
+      printf 'vus=1\niterations=1\n' ;;
+    baseline)
+      printf 'vus=2\nduration=1m\n' ;;
+    ramp-up)
+      printf 'startVUs=1\npreAllocatedVUs=50\nmaxVUs=500\nstages=30s:50,30s:200,30s:0\n' ;;
+    sustained)
+      printf 'rate=50\nduration=5m\npreAllocatedVUs=50\nmaxVUs=500\n' ;;
+    spike)
+      printf 'preAllocatedVUs=50\nmaxVUs=1000\nstages=10s:10,10s:500,30s:10,30s:0\n' ;;
+    stress)
+      printf 'preAllocatedVUs=100\nmaxVUs=2000\nstages=30s:200,30s:400,30s:600,30s:800,30s:1000,30s:0\n' ;;
+  esac
+}
+
+eff_or() { # eff_or <env_value> <default> — env wins when non-empty
+  if [ -n "$1" ]; then printf '%s' "$1"; else printf '%s' "$2"; fi
+}
+
+stages_total() { # "30s:50,30s:200,30s:0" -> "90s" (seconds-based stages only)
+  local total=0 part dur
+  local IFS=','
+  for part in $1; do
+    dur="${part%%:*}"
+    dur="${dur// /}"
+    case "$dur" in
+      *s) dur="${dur%s}" ;;
+      *) return 1 ;; # non-seconds unit: total not derivable
+    esac
+    case "$dur" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    total=$((total + dur))
+  done
+  printf '%ss' "$total"
+}
+
 write_manifest() { # write_manifest <dir> [scenario]
   local dir="$1" scenario="${2:-}"
   need docker
@@ -146,10 +191,59 @@ write_manifest() { # write_manifest <dir> [scenario]
   local executor=""
   case "$scenario" in
     smoke|baseline) executor="fixed-vus" ;;
-    ramp-up) executor="${K6_EXECUTOR:-ramping-arrival-rate}" ;;
+    ramp-up) executor="$(eff_or "${K6_EXECUTOR:-}" 'ramping-arrival-rate')" ;;
     sustained) executor="constant-arrival-rate" ;;
     spike|stress) executor="ramping-arrival-rate" ;;
   esac
+
+  # Resolve the EFFECTIVE workload configuration. Precedence mirrors k6 and
+  # docker compose interpolation: shell environment (load_dotenv already
+  # applied shell > .env) wins over the script defaults. Unset scenario-
+  # irrelevant fields stay empty and are recorded as null.
+  local d_rate="" d_duration="" d_vus="" d_iterations="" d_start_vus=""
+  local d_pre_vus="" d_max_vus="" d_stages="" k v
+  while IFS='=' read -r k v; do
+    [ -n "$k" ] || continue
+    case "$k" in
+      rate) d_rate="$v" ;;
+      duration) d_duration="$v" ;;
+      vus) d_vus="$v" ;;
+      iterations) d_iterations="$v" ;;
+      startVUs) d_start_vus="$v" ;;
+      preAllocatedVUs) d_pre_vus="$v" ;;
+      maxVUs) d_max_vus="$v" ;;
+      stages) d_stages="$v" ;;
+    esac
+  done < <(workload_defaults "$scenario")
+
+  local eff_rate eff_duration eff_vus eff_iterations eff_start_vus
+  local eff_pre_vus eff_max_vus eff_stages eff_p95 eff_fail_rate eff_stages_total
+  eff_rate="$(eff_or "${K6_RATE:-}" "$d_rate")"
+  eff_duration="$(eff_or "${K6_DURATION:-}" "$d_duration")"
+  eff_vus="$(eff_or "${K6_VUS:-}" "$d_vus")"
+  eff_iterations="$(eff_or "${K6_ITERATIONS:-}" "$d_iterations")"
+  eff_start_vus="$(eff_or "${K6_START_VUS:-}" "$d_start_vus")"
+  eff_pre_vus="$(eff_or "${K6_PREALLOCATED_VUS:-}" "$d_pre_vus")"
+  eff_max_vus="$(eff_or "${K6_MAX_VUS:-}" "$d_max_vus")"
+  eff_stages=""
+  # Each scenario's stages come from its own override variable only.
+  case "$scenario" in
+    ramp-up) eff_stages="$(eff_or "${K6_RAMP_STAGES:-}" "$d_stages")" ;;
+    spike) eff_stages="$(eff_or "${K6_SPIKE_STAGES:-}" "$d_stages")" ;;
+    stress) eff_stages="$(eff_or "${K6_STRESS_STAGES:-}" "$d_stages")" ;;
+  esac
+  eff_stages_total=""
+  if [ -n "$eff_stages" ]; then
+    eff_stages_total="$(stages_total "$eff_stages" || true)"
+    [ -n "$eff_stages_total" ] || eff_stages_total=""
+  fi
+  # Thresholds: p95 unset means 0 (disabled) per k6/lib/config.js; failRate
+  # unset means no failure-rate threshold (recorded as null).
+  eff_p95="${K6_THRESHOLD_P95_MS:-0}"
+  eff_fail_rate="${K6_THRESHOLD_FAIL_RATE:-}"
+  # Which K6_* variables were explicitly set (env or .env) vs. script defaults.
+  local env_overrides
+  env_overrides="$(env | sed -n 's/^\(K6_[A-Z0-9_]*\)=.*/\1/p' | sort | tr '\n' ' ')"
 
   if command -v jq >/dev/null 2>&1; then
     jq -n \
@@ -173,12 +267,12 @@ write_manifest() { # write_manifest <dir> [scenario]
       --arg k6Route "${K6_ROUTE:-/webatm/post-service}" --arg k6Method "${K6_METHOD:-POST}" \
       --arg k6Expected "${K6_EXPECTED_STATUS:-200}" --arg k6Payload "${K6_PAYLOAD_BYTES:-256}" \
       --arg k6Timeout "${K6_REQUEST_TIMEOUT:-60s}" \
-      --arg k6Rate "${K6_RATE:-}" --arg k6Duration "${K6_DURATION:-}" --arg k6Vus "${K6_VUS:-}" \
-      --arg k6Iterations "${K6_ITERATIONS:-}" --arg k6StartVus "${K6_START_VUS:-}" \
-      --arg k6PreVus "${K6_PREALLOCATED_VUS:-}" --arg k6MaxVus "${K6_MAX_VUS:-}" \
-      --arg k6P95 "${K6_THRESHOLD_P95_MS:-}" --arg k6FailRate "${K6_THRESHOLD_FAIL_RATE:-}" \
-      --arg k6Ramp "${K6_RAMP_STAGES:-}" --arg k6Spike "${K6_SPIKE_STAGES:-}" \
-      --arg k6Stress "${K6_STRESS_STAGES:-}" \
+      --arg rate "$eff_rate" --arg duration "$eff_duration" --arg vus "$eff_vus" \
+      --arg iterations "$eff_iterations" --arg startVus "$eff_start_vus" \
+      --arg preVus "$eff_pre_vus" --arg maxVus "$eff_max_vus" \
+      --arg stages "$eff_stages" --arg stagesTotal "$eff_stages_total" \
+      --arg p95 "$eff_p95" --arg failRate "$eff_fail_rate" \
+      --arg envOverrides "$env_overrides" \
       --arg cpusHost "$(nproc)" \
       --arg memHost "$(awk '/MemTotal/ {print $2" kB"}' /proc/meminfo)" \
       --arg dockerVer "$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)" \
@@ -193,11 +287,12 @@ write_manifest() { # write_manifest <dir> [scenario]
             route: $k6Route, method: $k6Method,
             payloadBytes: ($k6Payload | n), expectedStatus: ($k6Expected | n),
             requestTimeout: $k6Timeout,
-            rate: ($k6Rate | n), duration: ($k6Duration | s), vus: ($k6Vus | n),
-            iterations: ($k6Iterations | n), startVUs: ($k6StartVus | n),
-            preAllocatedVUs: ($k6PreVus | n), maxVUs: ($k6MaxVus | n),
-            stages: { ramp: ($k6Ramp | s), spike: ($k6Spike | s), stress: ($k6Stress | s) },
-            thresholds: { p95Ms: ($k6P95 | n), failRate: ($k6FailRate | n) }
+            rate: ($rate | n), duration: ($duration | s), vus: ($vus | n),
+            iterations: ($iterations | n), startVUs: ($startVus | n),
+            preAllocatedVUs: ($preVus | n), maxVUs: ($maxVus | n),
+            stages: ($stages | s), stagesTotalDuration: ($stagesTotal | s),
+            thresholds: { p95Ms: ($p95 | n), failRate: ($failRate | s) },
+            envOverrides: ($envOverrides | [splits(" +")] | map(select(. != "")))
           },
           images: {
             gateway: { ref: $gwImg, id: $gwId, repoDigests: ($gwDig | [splits(" +")] | map(select(. != ""))) },
@@ -224,8 +319,19 @@ write_manifest() { # write_manifest <dir> [scenario]
       printf '{\n'
       printf '  "timestamp": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       printf '  "git": { "sha": "%s", "branch": "%s", "dirty": %s },\n' "$(git_sha)" "$(git_branch)" "$(git_dirty)"
-      printf '  "workload": { "scenario": "%s", "route": "%s", "method": "%s", "requestTimeout": "%s" },\n' \
-        "$scenario" "${K6_ROUTE:-/webatm/post-service}" "${K6_METHOD:-POST}" "${K6_REQUEST_TIMEOUT:-60s}"
+      printf '  "workload": { "scenario": "%s", "executor": "%s", "route": "%s", "method": "%s", "payloadBytes": %s, "expectedStatus": %s, "requestTimeout": "%s", "rate": %s, "duration": %s, "vus": %s, "iterations": %s, "startVUs": %s, "preAllocatedVUs": %s, "maxVUs": %s, "stages": %s, "stagesTotalDuration": %s, "thresholds": { "p95Ms": %s, "failRate": %s } },\n' \
+        "$scenario" "$executor" "${K6_ROUTE:-/webatm/post-service}" "${K6_METHOD:-POST}" \
+        "${K6_PAYLOAD_BYTES:-256}" "${K6_EXPECTED_STATUS:-200}" "${K6_REQUEST_TIMEOUT:-60s}" \
+        "$([ -n "$eff_rate" ] && echo "$eff_rate" || echo null)" \
+        "$([ -n "$eff_duration" ] && echo "\"$eff_duration\"" || echo null)" \
+        "$([ -n "$eff_vus" ] && echo "$eff_vus" || echo null)" \
+        "$([ -n "$eff_iterations" ] && echo "$eff_iterations" || echo null)" \
+        "$([ -n "$eff_start_vus" ] && echo "$eff_start_vus" || echo null)" \
+        "$([ -n "$eff_pre_vus" ] && echo "$eff_pre_vus" || echo null)" \
+        "$([ -n "$eff_max_vus" ] && echo "$eff_max_vus" || echo null)" \
+        "$([ -n "$eff_stages" ] && echo "\"$eff_stages\"" || echo null)" \
+        "$([ -n "$eff_stages_total" ] && echo "\"$eff_stages_total\"" || echo null)" \
+        "$eff_p95" "$([ -n "$eff_fail_rate" ] && echo "\"$eff_fail_rate\"" || echo null)"
       printf '  "images": { "gateway": { "ref": "%s", "id": "%s" }, "simulator": { "id": "%s" } },\n' \
         "$gateway_img" "$(image_id "$gateway_img")" "$(image_id "$sim_img")"
       printf '  "profile": { "memory": "%s", "cpus": %s, "heapPercent": %s, "reservation": "%s" },\n' \
