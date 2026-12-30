@@ -1,6 +1,6 @@
 // Spike: sudden burst on top of a low baseline, then recovery.
 // k6 run scripts/spike.js
-import { GATEWAY_URL, ROUTE, METHOD, str, parseStages, buildBody, baseThresholds } from '../lib/config.js';
+import { GATEWAY_URL, ROUTE, METHOD, num, str, parseStages, buildBody, baseThresholds } from '../lib/config.js';
 import { doRequest } from '../lib/common.js';
 
 // Default: 10s @ 10 rps -> 10s @ 500 rps (burst) -> 30s back to 10 rps (drain)
@@ -14,8 +14,8 @@ export const options = {
     spike: {
       executor: 'ramping-arrival-rate',
       stages,
-      preAllocatedVUs: 50,
-      maxVUs: 1000,
+      preAllocatedVUs: num('K6_PREALLOCATED_VUS', 50),
+      maxVUs: num('K6_MAX_VUS', 1000),
     },
   },
   thresholds: baseThresholds(),

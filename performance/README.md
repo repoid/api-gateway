@@ -109,10 +109,13 @@ TLS verification is skipped with the k6 CLI flag `--insecure-skip-tls-verify`
 alone is ignored by k6 v2.x). Result files are written as the invoking user
 (`compose run -u`).
 
-Override per run via `.env` or shell env (all optional): `K6_ROUTE`,
-`K6_METHOD`, `K6_RATE`, `K6_DURATION`, `K6_VUS`, `K6_PAYLOAD_BYTES`,
-`K6_EXPECTED_STATUS`, `K6_THRESHOLD_P95_MS`, `K6_THRESHOLD_FAIL_RATE`,
-`K6_RAMP_STAGES`, `K6_SPIKE_STAGES`, `K6_STRESS_STAGES`, `K6_EXECUTOR`.
+Override per run via `.env` or shell env (all optional; names match the
+scripts exactly): `K6_ROUTE`, `K6_METHOD`, `K6_EXPECTED_STATUS`,
+`K6_PAYLOAD_BYTES`, `K6_REQUEST_TIMEOUT` (default `60s`), `K6_VUS`,
+`K6_ITERATIONS` (smoke), `K6_DURATION` (baseline/sustained), `K6_RATE`
+(sustained), `K6_START_VUS`, `K6_PREALLOCATED_VUS`, `K6_MAX_VUS` (ramping
+executors), `K6_EXECUTOR`, `K6_RAMP_STAGES`, `K6_SPIKE_STAGES`,
+`K6_STRESS_STAGES`, `K6_THRESHOLD_P95_MS`, `K6_THRESHOLD_FAIL_RATE`.
 Example: `K6_RATE=200 K6_DURATION=10m ./run.sh k6 sustained`.
 
 **Stress and any sustained/high-rate runs require explicit owner
@@ -128,10 +131,14 @@ Every `run.sh k6` invocation writes to `results/<UTC-ts>-<scenario>-<gitsha>/`:
 
 - `summary.json` — k6 summary export (latency percentiles, RPS, checks).
 - `k6.log` — full k6 output.
-- `manifest.json` — reproducibility record: git SHA/branch/dirty, image refs
-  and IDs (gateway, simulator, k6, Prometheus, Grafana), tool versions,
-  profile limits, pool size, simulator config, k6 overrides, host CPU/RAM and
-  Docker version.
+- `manifest.json` — reproducibility record: git SHA/branch/dirty; workload
+  (scenario, executor, route, method, payload size, expected status, request
+  timeout, rate/duration/VUs/iterations, ramp/spike/stress stages,
+  thresholds); image refs **plus** Docker image IDs and registry `RepoDigests`
+  (recorded separately — locally-built images have no repo digest), tool
+  versions; profile limits; pool size; full simulator config (latency, jitter,
+  seed, deterministic, payload, status, error rate/status/mode, logging,
+  sample cap); host CPU/RAM and Docker version.
 
 `results/*` is git-ignored (only `results/.gitkeep` is tracked). Refresh a
 manifest with `./run.sh manifest [dir]`. Simulator-side percentiles:
@@ -147,9 +154,11 @@ manifest with `./run.sh manifest [dir]`. Simulator-side percentiles:
   outcome, exception).
 - **Pool gauges** (six registered in Reactor Netty): total / active / idle /
   max / max.pending / pending connections →
-  `reactor_netty_connection_provider_*`. Note: pools are created lazily per
-  origin, so these gauges only appear **after the first routed request** —
-  run a smoke before judging "missing metrics".
+  `reactor_netty_connection_provider_{total,active,idle,max,max_pending,pending}_connections`.
+  Note: pools are created lazily per origin, so these gauges only appear
+  **after the first routed request**. `run.sh check` issues one probe request
+  through the default route before asserting all six gauge names, so it does
+  not need a prior smoke run.
 - **Prometheus** scrapes every 1s; retention 6h (`PROM_RETENTION`). The
   `insecure_skip_verify: true` TLS setting is scoped to this test stack and
   the image's bundled TEST keystore only.
@@ -168,8 +177,12 @@ manifest with `./run.sh manifest [dir]`. Simulator-side percentiles:
   `/__sim/reset`.
 - Echoes/generates `X-Correlation-ID` so k6, gateway and simulator
   observations can be tied to one request.
-- `SIM_DETERMINISTIC=true` fixes latency and uses a periodic error schedule —
-  fully reproducible runs.
+- `SIM_DETERMINISTIC=true` fixes latency and injects errors on a cumulative
+  (Bresenham-style) schedule that tracks the configured rate exactly within
+  one request — the injected error *sequence* is reproducible for a given
+  rate. Measured end-to-end latency still varies with gateway/JVM/host
+  timing; deterministic mode does **not** guarantee identical measured
+  latency across runs.
 - Tests: `docker compose -f compose.yaml build upstream-simulator` runs
   `go vet`-clean tests inside the build stage (no host Go needed).
 
@@ -181,7 +194,7 @@ manifest with `./run.sh manifest [dir]`. Simulator-side percentiles:
    self-signed TEST certificate — nothing in this environment is
    security-grade.
 2. **Lazy pool metrics**: connection-pool gauges appear only after first
-   traffic per origin.
+   traffic per origin (`run.sh check` works around this with a probe request).
 3. **Single-node harness**: results are host-specific; record the manifest
    with every run and compare manifests, not just numbers.
 4. **Image pins**: `grafana/k6:v2.4.0` and `prom/prometheus:v3.17.0` tags
@@ -193,9 +206,12 @@ manifest with `./run.sh manifest [dir]`. Simulator-side percentiles:
 
 ```bash
 ./run.sh build && ./run.sh up
-./run.sh check                 # containers healthy, actuator up, targets UP
-./run.sh k6 smoke              # 1/1 checks pass; results dir created
-./run.sh check                 # now gateway + pool metrics should be present
+./run.sh check                 # enforces: healthy container, actuator, targets UP,
+                               # simulator; probes the route, then asserts the
+                               # gateway timer + all six pool gauges. Exits
+                               # non-zero and prints FAIL lines on any problem.
+./run.sh k6 smoke              # 3/3 checks pass (status, exact correlation-ID
+                               # echo, non-empty body); results dir created
 ./run.sh stats                 # simulator saw the request
 ```
 

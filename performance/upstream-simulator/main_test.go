@@ -198,9 +198,89 @@ func TestDeterministicErrorSchedule(t *testing.T) {
 			errorCount++
 		}
 	}
-	// Deterministic schedule with rate 0.2 => every 5th request (5 and 10).
+	// Cumulative schedule with rate 0.2 => errors on requests #5 and #10.
 	if errorCount != 2 {
 		t.Fatalf("error count = %d, want 2 (requests #5 and #10)", errorCount)
+	}
+}
+
+func TestErrorInjectorRates(t *testing.T) {
+	cases := []struct {
+		rate float64
+		want int // exact error count over 1000 requests
+	}{
+		{0, 0},
+		{0.1, 100},
+		{0.25, 250},
+		{0.4, 400},
+		{0.5, 500},
+		{1.0, 1000},
+	}
+	for _, c := range cases {
+		e := newErrorInjector(c.rate)
+		got := 0
+		for i := 0; i < 1000; i++ {
+			if e.next() {
+				got++
+			}
+		}
+		if got != c.want {
+			t.Fatalf("rate %v: errors = %d, want %d over 1000 requests", c.rate, got, c.want)
+		}
+	}
+}
+
+func TestErrorInjectorFractionalRateWithinOne(t *testing.T) {
+	// Rates that are not near unit fractions must stay within one error of
+	// rate*N over any window; the old round(1/rate) period scheme failed this
+	// (e.g. 0.4 -> period 3 -> 33.3% instead of 40%).
+	for _, rate := range []float64{0.07, 0.33, 0.4, 0.67} {
+		e := newErrorInjector(rate)
+		const n = 997 // prime window
+		got := 0
+		for i := 0; i < n; i++ {
+			if e.next() {
+				got++
+			}
+		}
+		want := int(rate * n)
+		if got < want || got > want+1 {
+			t.Fatalf("rate %v: errors = %d, want within [%d, %d] over %d requests", rate, got, want, want+1, n)
+		}
+	}
+}
+
+func TestErrorInjectorSequenceReproducible(t *testing.T) {
+	a := newErrorInjector(0.4)
+	b := newErrorInjector(0.4)
+	for i := 0; i < 10000; i++ {
+		if a.next() != b.next() {
+			t.Fatalf("sequences diverged at request %d", i+1)
+		}
+	}
+}
+
+func TestDeterministicErrorScheduleUnusualRate(t *testing.T) {
+	cfg := testConfig()
+	cfg.ErrorRate = 0.4
+	cfg.Deterministic = true
+	cfg.ErrorStatus = 500
+	srv := newTestServer(t, cfg)
+
+	const n = 100
+	errorCount := 0
+	for i := 0; i < n; i++ {
+		res, err := http.Post(srv.URL+"/webatm/post-service", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("POST %d failed: %v", i, err)
+		}
+		res.Body.Close()
+		if res.StatusCode == 500 {
+			errorCount++
+		}
+	}
+	if errorCount != 40 {
+		t.Fatalf("error count = %d, want 40 (rate 0.4 over %d sequential requests)", errorCount, n)
 	}
 }
 

@@ -41,6 +41,9 @@ json() { # jq if available, else python fallback
 }
 
 image_id() { docker image inspect --format '{{.Id}}' "$1" 2>/dev/null || echo "missing"; }
+# Registry digests (RepoDigests) — distinct from the image config ID above.
+# Locally-built images have none (empty string).
+image_digests() { docker image inspect --format '{{range .RepoDigests}}{{.}} {{end}}' "$1" 2>/dev/null || true; }
 
 git_sha() { git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo "nogit"; }
 git_branch() { git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "nogit"; }
@@ -100,67 +103,105 @@ cmd_profile() {
   echo "Apply with: ${COMPOSE[*]} up -d --force-recreate gateway"
 }
 
-write_manifest() { # write_manifest <dir>
-  local dir="$1"
+write_manifest() { # write_manifest <dir> [scenario]
+  local dir="$1" scenario="${2:-}"
   need docker
   mkdir -p "$dir"
   local gateway_img="${ATM_GATEWAY_IMAGE:-atm-gateway:25}"
+  local sim_img="atm-perf-upstream-simulator:local"
   local k6_img="${K6_IMAGE:-grafana/k6:latest}"
   local prom_img="${PROMETHEUS_IMAGE:-prom/prometheus:latest}"
   local grafana_img="${GRAFANA_IMAGE:-grafana/grafana:latest}"
-  local k6_version
+  local k6_version prom_version
   k6_version="$(docker run --rm --entrypoint k6 "$k6_img" version -q 2>/dev/null || echo unknown)"
-  local prom_version
   prom_version="$(docker run --rm --entrypoint /bin/prometheus "$prom_img" --version 2>/dev/null | head -1 | awk '{print $3}' || echo unknown)"
+
+  # Default executor per scenario (overridable only for ramp-up via K6_EXECUTOR).
+  local executor=""
+  case "$scenario" in
+    smoke|baseline) executor="fixed-vus" ;;
+    ramp-up) executor="${K6_EXECUTOR:-ramping-arrival-rate}" ;;
+    sustained) executor="constant-arrival-rate" ;;
+    spike|stress) executor="ramping-arrival-rate" ;;
+  esac
 
   if command -v jq >/dev/null 2>&1; then
     jq -n \
       --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       --arg sha "$(git_sha)" --arg branch "$(git_branch)" --arg dirty "$(git_dirty)" \
-      --arg gwImg "$gateway_img" --arg gwId "$(image_id "$gateway_img")" \
-      --arg simId "$(image_id atm-perf-upstream-simulator:local)" \
-      --arg k6Img "$k6_img" --arg k6Id "$(image_id "$k6_img")" --arg k6Ver "$k6_version" \
-      --arg promImg "$prom_img" --arg promId "$(image_id "$prom_img")" --arg promVer "$prom_version" \
-      --arg grafanaImg "$grafana_img" --arg grafanaId "$(image_id "$grafana_img")" \
+      --arg scenario "$scenario" --arg executor "$executor" \
+      --arg gwImg "$gateway_img" --arg gwId "$(image_id "$gateway_img")" --arg gwDig "$(image_digests "$gateway_img")" \
+      --arg simImg "$sim_img" --arg simId "$(image_id "$sim_img")" --arg simDig "$(image_digests "$sim_img")" \
+      --arg k6Img "$k6_img" --arg k6Id "$(image_id "$k6_img")" --arg k6Dig "$(image_digests "$k6_img")" --arg k6Ver "$k6_version" \
+      --arg promImg "$prom_img" --arg promId "$(image_id "$prom_img")" --arg promDig "$(image_digests "$prom_img")" --arg promVer "$prom_version" \
+      --arg grafanaImg "$grafana_img" --arg grafanaId "$(image_id "$grafana_img")" --arg grafanaDig "$(image_digests "$grafana_img")" \
       --arg mem "${PROFILE_MEMORY:-2g}" --arg cpus "${PROFILE_CPUS:-2}" \
       --arg heapPct "${PROFILE_HEAP_PERCENT:-50.0}" --arg res "${PROFILE_MEMORY_RESERVATION:-1g}" \
       --arg pool "${ATM_POOL_MAX_CONNECTIONS:-4000}" \
       --arg simLatency "${SIM_BASE_LATENCY_MS:-10}" --arg simJitter "${SIM_LATENCY_JITTER_MS:-0}" \
       --arg simSeed "${SIM_SEED:-42}" --arg simDet "${SIM_DETERMINISTIC:-false}" \
-      --arg simPayload "${SIM_PAYLOAD_BYTES:-1024}" --arg simErr "${SIM_ERROR_RATE:-0}" \
+      --arg simPayload "${SIM_PAYLOAD_BYTES:-1024}" --arg simStatus "${SIM_STATUS:-200}" \
+      --arg simErr "${SIM_ERROR_RATE:-0}" --arg simErrStatus "${SIM_ERROR_STATUS:-500}" \
+      --arg simErrMode "${SIM_ERROR_MODE:-status}" --arg simLog "${SIM_LOG_REQUESTS:-false}" \
+      --arg simSamples "${SIM_MAX_SAMPLES:-10000}" \
       --arg k6Route "${K6_ROUTE:-/webatm/post-service}" --arg k6Method "${K6_METHOD:-POST}" \
+      --arg k6Expected "${K6_EXPECTED_STATUS:-200}" --arg k6Payload "${K6_PAYLOAD_BYTES:-256}" \
+      --arg k6Timeout "${K6_REQUEST_TIMEOUT:-60s}" \
       --arg k6Rate "${K6_RATE:-}" --arg k6Duration "${K6_DURATION:-}" --arg k6Vus "${K6_VUS:-}" \
+      --arg k6Iterations "${K6_ITERATIONS:-}" --arg k6StartVus "${K6_START_VUS:-}" \
+      --arg k6PreVus "${K6_PREALLOCATED_VUS:-}" --arg k6MaxVus "${K6_MAX_VUS:-}" \
+      --arg k6P95 "${K6_THRESHOLD_P95_MS:-}" --arg k6FailRate "${K6_THRESHOLD_FAIL_RATE:-}" \
+      --arg k6Ramp "${K6_RAMP_STAGES:-}" --arg k6Spike "${K6_SPIKE_STAGES:-}" \
+      --arg k6Stress "${K6_STRESS_STAGES:-}" \
       --arg cpusHost "$(nproc)" \
       --arg memHost "$(awk '/MemTotal/ {print $2" kB"}' /proc/meminfo)" \
       --arg dockerVer "$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)" \
-      '{
-        timestamp: $ts,
-        git: { sha: $sha, branch: $branch, dirty: ($dirty == "true") },
-        images: {
-          gateway: { ref: $gwImg, id: $gwId },
-          simulator: { ref: "atm-perf-upstream-simulator:local", id: $simId },
-          k6: { ref: $k6Img, id: $k6Id, version: $k6Ver },
-          prometheus: { ref: $promImg, id: $promId, version: $promVer },
-          grafana: { ref: $grafanaImg, id: $grafanaId }
-        },
-        profile: { memory: $mem, cpus: ($cpus | tonumber), heapPercent: ($heapPct | tonumber), reservation: $res },
-        pool: { maxConnections: ($pool | tonumber) },
-        simulator: {
-          baseLatencyMs: ($simLatency | tonumber), latencyJitterMs: ($simJitter | tonumber),
-          seed: ($simSeed | tonumber), deterministic: ($simDet == "true"),
-          payloadBytes: ($simPayload | tonumber), errorRate: ($simErr | tonumber)
-        },
-        k6: { route: $k6Route, method: $k6Method, rate: $k6Rate, duration: $k6Duration, vus: $k6Vus },
-        host: { cpus: ($cpusHost | tonumber), memTotal: $memHost, dockerVersion: $dockerVer }
-      }' > "$dir/manifest.json"
+      '
+        def n: if . == "" then null else tonumber end;
+        def s: if . == "" then null else . end;
+        {
+          timestamp: $ts,
+          git: { sha: $sha, branch: $branch, dirty: ($dirty == "true") },
+          workload: {
+            scenario: ($scenario | s), executor: ($executor | s),
+            route: $k6Route, method: $k6Method,
+            payloadBytes: ($k6Payload | n), expectedStatus: ($k6Expected | n),
+            requestTimeout: $k6Timeout,
+            rate: ($k6Rate | n), duration: ($k6Duration | s), vus: ($k6Vus | n),
+            iterations: ($k6Iterations | n), startVUs: ($k6StartVus | n),
+            preAllocatedVUs: ($k6PreVus | n), maxVUs: ($k6MaxVus | n),
+            stages: { ramp: ($k6Ramp | s), spike: ($k6Spike | s), stress: ($k6Stress | s) },
+            thresholds: { p95Ms: ($k6P95 | n), failRate: ($k6FailRate | n) }
+          },
+          images: {
+            gateway: { ref: $gwImg, id: $gwId, repoDigests: ($gwDig | [splits(" +")] | map(select(. != ""))) },
+            simulator: { ref: $simImg, id: $simId, repoDigests: ($simDig | [splits(" +")] | map(select(. != ""))) },
+            k6: { ref: $k6Img, id: $k6Id, repoDigests: ($k6Dig | [splits(" +")] | map(select(. != ""))), version: $k6Ver },
+            prometheus: { ref: $promImg, id: $promId, repoDigests: ($promDig | [splits(" +")] | map(select(. != ""))), version: $promVer },
+            grafana: { ref: $grafanaImg, id: $grafanaId, repoDigests: ($grafanaDig | [splits(" +")] | map(select(. != ""))) }
+          },
+          profile: { memory: $mem, cpus: ($cpus | n), heapPercent: ($heapPct | n), reservation: $res },
+          pool: { maxConnections: ($pool | n) },
+          simulator: {
+            baseLatencyMs: ($simLatency | n), latencyJitterMs: ($simJitter | n),
+            seed: ($simSeed | n), deterministic: ($simDet == "true"),
+            payloadBytes: ($simPayload | n), status: ($simStatus | n),
+            errorRate: ($simErr | n), errorStatus: ($simErrStatus | n),
+            errorMode: $simErrMode, logRequests: ($simLog == "true"),
+            maxSamples: ($simSamples | n)
+          },
+          host: { cpus: ($cpusHost | n), memTotal: $memHost, dockerVersion: $dockerVer }
+        }' > "$dir/manifest.json"
   else
     # Fallback without jq: minimal manifest via printf.
     {
       printf '{\n'
       printf '  "timestamp": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       printf '  "git": { "sha": "%s", "branch": "%s", "dirty": %s },\n' "$(git_sha)" "$(git_branch)" "$(git_dirty)"
+      printf '  "workload": { "scenario": "%s", "route": "%s", "method": "%s", "requestTimeout": "%s" },\n' \
+        "$scenario" "${K6_ROUTE:-/webatm/post-service}" "${K6_METHOD:-POST}" "${K6_REQUEST_TIMEOUT:-60s}"
       printf '  "images": { "gateway": { "ref": "%s", "id": "%s" }, "simulator": { "id": "%s" } },\n' \
-        "$gateway_img" "$(image_id "$gateway_img")" "$(image_id atm-perf-upstream-simulator:local)"
+        "$gateway_img" "$(image_id "$gateway_img")" "$(image_id "$sim_img")"
       printf '  "profile": { "memory": "%s", "cpus": %s },\n' "${PROFILE_MEMORY:-2g}" "${PROFILE_CPUS:-2}"
       printf '  "host": { "cpus": %s, "memTotal": "%s" }\n' "$(nproc)" "$(awk '/MemTotal/ {print $2" kB"}' /proc/meminfo)"
       printf '}\n'
@@ -206,21 +247,30 @@ cmd_k6() {
   # verification is skipped via the CLI flag (reliable across k6 versions; the
   # per-request param alone is ignored by k6 v2.x). -u keeps result files
   # owned by the invoking user (the k6 image runs as uid 12345 by default).
+  #
+  # Exit status: the pipeline ends in `tee`, and pipefail would otherwise make
+  # a k6 failure abort the script before the manifest is written. Capture the
+  # pipeline status, always write the manifest, then propagate k6's status.
+  local rc=0
   if [ "$mode" = "container" ]; then
     "${COMPOSE[@]}" run --rm -u "$(id -u):$(id -g)" k6 \
       run --insecure-skip-tls-verify "/k6/$script" \
-      --summary-export "/results/$rel/summary.json" 2>&1 | tee "$dir/k6.log"
+      --summary-export "/results/$rel/summary.json" 2>&1 | tee "$dir/k6.log" || rc=$?
   else
     need k6
     echo "Running k6 from host against $GATEWAY_HOST (external mode)..."
     K6_URL="$GATEWAY_HOST" \
       k6 run --insecure-skip-tls-verify "k6/$script" \
-      --summary-export "$dir/summary.json" 2>&1 | tee "$dir/k6.log"
+      --summary-export "$dir/summary.json" 2>&1 | tee "$dir/k6.log" || rc=$?
   fi
 
-  write_manifest "$dir"
+  write_manifest "$dir" "$scenario"
   echo "results: $dir/"
   ls -la "$dir"
+  if [ "$rc" -ne 0 ]; then
+    echo "k6 exited with status $rc (thresholds/checks failed or run error)" >&2
+  fi
+  return "$rc"
 }
 
 cmd_stats() {
@@ -228,37 +278,117 @@ cmd_stats() {
 }
 
 cmd_check() {
+  # Enforcement split:
+  #  - INFRA checks (containers, health, actuator, scrape targets, simulator)
+  #    must pass at all times.
+  #  - POST-TRAFFIC checks (gateway timer + the six pool gauges) are only
+  #    meaningful after routed traffic; a single probe request is issued here
+  #    to force lazy per-origin pool registration, then all seven are asserted.
+  # Any failure sets ok=1 and the command exits non-zero without printing
+  # "CHECK PASSED".
   local ok=0
+  local route="${K6_ROUTE:-/webatm/post-service}"
+  local expect="${K6_EXPECTED_STATUS:-200}"
+
   echo "== containers =="
   docker ps --filter "name=atm-" --format 'table {{.Names}}\t{{.Status}}' || true
 
-  echo; echo "== gateway health =="
+  echo; echo "== gateway health (infra) =="
   local hs
   hs="$(docker inspect -f '{{.State.Health.Status}}' "$GATEWAY_CONTAINER" 2>/dev/null || echo missing)"
   echo "health status: $hs"
-  [ "$hs" = "healthy" ] || ok=1
+  if [ "$hs" != "healthy" ]; then echo "FAIL: gateway container not healthy"; ok=1; fi
 
-  echo; echo "== actuator =="
-  curl -fsSk "$GATEWAY_HOST/actuator/health" | json || { echo "actuator unreachable"; ok=1; }
+  echo; echo "== actuator (infra) =="
+  if curl -fsSk "$GATEWAY_HOST/actuator/health" | json >/dev/null; then
+    echo "actuator reachable"
+  else
+    echo "FAIL: actuator unreachable at $GATEWAY_HOST"
+    ok=1
+  fi
 
-  echo; echo "== prometheus targets =="
-  curl -fsS "http://127.0.0.1:${PROM_HOST_PORT:-9090}/api/v1/targets" \
-    | json '.data.activeTargets | map({scrapeUrl: .labels.instance, health: .health, lastError: .lastError})' \
-    || { echo "prometheus unreachable"; ok=1; }
+  echo; echo "== prometheus targets (infra) =="
+  local tjson nbad
+  if ! tjson="$(curl -fsS "http://127.0.0.1:${PROM_HOST_PORT:-9090}/api/v1/targets" 2>/dev/null)"; then
+    echo "FAIL: prometheus unreachable at http://127.0.0.1:${PROM_HOST_PORT:-9090}"
+    ok=1
+  elif command -v jq >/dev/null 2>&1; then
+    printf '%s' "$tjson" | jq -r '.data.activeTargets[] | "  \(.labels.instance) -> \(.health)\(if .lastError and .lastError != "" then " (\(.lastError))" else "" end)"'
+    nbad="$(printf '%s' "$tjson" | jq '[.data.activeTargets[] | select(.health != "up")] | length')"
+    if [ "$nbad" != "0" ]; then
+      echo "FAIL: $nbad scrape target(s) not up"
+      ok=1
+    else
+      echo "  all targets up"
+    fi
+  else
+    if ! printf '%s' "$tjson" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+bad = 0
+for t in d["data"]["activeTargets"]:
+    inst = t.get("labels", {}).get("instance", "?")
+    err = t.get("lastError", "")
+    print("  %s -> %s%s" % (inst, t["health"], (" (" + err + ")") if err else ""))
+    if t["health"] != "up":
+        bad += 1
+print("  all targets up" if bad == 0 else "FAIL: %d scrape target(s) not up" % bad)
+sys.exit(1 if bad else 0)
+'; then
+      ok=1
+    fi
+  fi
 
-  echo; echo "== gateway metrics present? (run a smoke first if empty) =="
-  local n
-  n="$(curl -fsSk "$GATEWAY_HOST/actuator/prometheus" 2>/dev/null | grep -c '^spring_cloud_gateway_requests' || true)"
-  echo "spring_cloud_gateway_requests* series lines: ${n:-0}"
-  n="$(curl -fsSk "$GATEWAY_HOST/actuator/prometheus" 2>/dev/null | grep -c '^reactor_netty_connection_provider' || true)"
-  echo "reactor_netty_connection_provider* series lines: ${n:-0} (pool gauges appear after first traffic)"
+  echo; echo "== routed probe (forces lazy per-origin pool registration) =="
+  local code
+  code="$(curl -sk -o /dev/null -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' \
+    -H "X-Correlation-ID: perf-check-$(date +%s)" \
+    -d '{"terminalId":"PERF-CHECK","txnType":"BALANCE"}' \
+    "$GATEWAY_HOST$route" 2>/dev/null || echo 000)"
+  if [ "$code" = "$expect" ]; then
+    echo "  POST $route -> $code (ok)"
+  else
+    echo "FAIL: POST $route -> $code (want $expect)"
+    ok=1
+  fi
 
-  echo; echo "== simulator =="
-  curl -fsS "$SIM_HOST/healthz" && echo " (simulator ok)" || { echo "simulator unreachable"; ok=1; }
+  echo; echo "== gateway metrics (post-probe) =="
+  local metrics n
+  metrics="$(curl -fsSk "$GATEWAY_HOST/actuator/prometheus" 2>/dev/null || true)"
+  n="$(printf '%s\n' "$metrics" | grep -c '^spring_cloud_gateway_requests' || true)"
+  echo "  spring_cloud_gateway_requests* series lines: ${n:-0}"
+  if [ "${n:-0}" -gt 0 ]; then
+    echo "  gateway timer metrics present"
+  else
+    echo "FAIL: gateway timer metrics missing after probe"
+    ok=1
+  fi
+  local g
+  for g in total active idle max max_pending pending; do
+    if printf '%s\n' "$metrics" | grep -q "^reactor_netty_connection_provider_${g}_connections"; then
+      echo "  pool gauge reactor_netty_connection_provider_${g}_connections: present"
+    else
+      echo "FAIL: pool gauge reactor_netty_connection_provider_${g}_connections missing"
+      ok=1
+    fi
+  done
+
+  echo; echo "== simulator (infra) =="
+  if curl -fsS "$SIM_HOST/healthz" >/dev/null 2>&1; then
+    echo "  simulator reachable"
+  else
+    echo "FAIL: simulator unreachable at $SIM_HOST"
+    ok=1
+  fi
 
   echo
-  if [ "$ok" -eq 0 ]; then echo "CHECK PASSED"; else echo "CHECK FAILED (see above)"; fi
-  return "$ok"
+  if [ "$ok" -eq 0 ]; then
+    echo "CHECK PASSED"
+    return 0
+  fi
+  echo "CHECK FAILED (see FAIL lines above)"
+  return 1
 }
 
 cmd_logs() { "${COMPOSE[@]}" logs -f "$@"; }

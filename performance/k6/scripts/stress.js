@@ -1,7 +1,7 @@
 // Stress: push past the expected capacity until failure behaviour is visible.
 // OWNER AUTHORIZATION REQUIRED before running (see README "Stress profiles").
 // k6 run scripts/stress.js   (K6_STRESS_STAGES, K6_MAX_VUS configurable)
-import { GATEWAY_URL, ROUTE, METHOD, str, parseStages, buildBody } from '../lib/config.js';
+import { GATEWAY_URL, ROUTE, METHOD, num, str, parseStages, buildBody } from '../lib/config.js';
 import { doRequest } from '../lib/common.js';
 
 // Default: 30s @ 200 -> +200 every 30s up to 1000 rps -> 30s drain.
@@ -16,8 +16,8 @@ export const options = {
     stress: {
       executor: 'ramping-arrival-rate',
       stages,
-      preAllocatedVUs: 100,
-      maxVUs: 2000,
+      preAllocatedVUs: num('K6_PREALLOCATED_VUS', 100),
+      maxVUs: num('K6_MAX_VUS', 2000),
     },
   },
   // Stress runs are intentionally threshold-free: the point is to OBSERVE the

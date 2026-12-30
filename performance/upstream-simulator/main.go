@@ -6,8 +6,9 @@
 // measure the gateway instead of real bank services.
 //
 // Configuration is environment-variable only (see README.md). With
-// SIM_DETERMINISTIC=true latency and error injection become fully
-// reproducible for a given seed.
+// SIM_DETERMINISTIC=true latency is fixed and error injection follows a
+// cumulative schedule, so the injected error SEQUENCE is reproducible for a
+// given rate; measured end-to-end latency still varies with system timing.
 //
 // NOTE: the gateway reaches this simulator over cleartext HTTP, so HTTP/2 is
 // never negotiated (Reactor Netty does not use h2c for http:// origins).
@@ -221,6 +222,7 @@ type Simulator struct {
 	mu     sync.Mutex
 	stats  map[string]*endpointStats
 	reqNum uint64
+	errInj errorInjector
 
 	started time.Time
 }
@@ -229,6 +231,7 @@ func NewSimulator(cfg Config) *Simulator {
 	return &Simulator{
 		cfg:     cfg,
 		rng:     mrand.New(mrand.NewSource(cfg.Seed)),
+		errInj:  newErrorInjector(cfg.ErrorRate),
 		stats:   make(map[string]*endpointStats),
 		started: time.Now(),
 	}
@@ -256,25 +259,64 @@ func (s *Simulator) nextJitter() time.Duration {
 	return time.Duration(off) * time.Millisecond
 }
 
-// shouldError decides error injection for request n (1-based).
-// Deterministic mode uses a strict periodic schedule (every round(1/rate)-th
-// request); non-deterministic mode draws from the seeded RNG.
-func (s *Simulator) shouldError(n uint64) bool {
+// errorInjector decides error injection with a cumulative (Bresenham-style)
+// schedule: the configured rate is expressed as an exact integer fraction
+// num/den (scaled by 1e9), and an error is injected whenever the accumulated
+// numerator reaches den. Over any window of N requests the injected count is
+// exactly floor(rate*N) (within one for rates beyond 9 decimal places) —
+// unlike rounding 1/rate to an integer period, which distorts rates that are
+// not near unit fractions (e.g. 0.4 -> period 3 -> 33.3% instead of 40%),
+// and unlike float accumulation, which drifts (0.1 over 1000 requests loses
+// one error). The sequence is fully reproducible for a given rate and request
+// order.
+type errorInjector struct {
+	num, den int64 // rate as num/den
+	accum    int64
+}
+
+const errorRateScale = int64(1e9)
+
+func newErrorInjector(rate float64) errorInjector {
+	num := int64(math.Round(rate * float64(errorRateScale)))
+	if num < 0 {
+		num = 0
+	}
+	if num > errorRateScale {
+		num = errorRateScale
+	}
+	return errorInjector{num: num, den: errorRateScale}
+}
+
+func (e *errorInjector) next() bool {
+	if e.num <= 0 {
+		return false
+	}
+	if e.num >= e.den {
+		return true
+	}
+	e.accum += e.num
+	if e.accum >= e.den {
+		e.accum -= e.den
+		return true
+	}
+	return false
+}
+
+// shouldError decides error injection. Deterministic mode uses the cumulative
+// schedule above (guarded by rngMu for safe concurrent use); non-deterministic
+// mode draws from the seeded RNG.
+func (s *Simulator) shouldError() bool {
 	if s.cfg.ErrorRate <= 0 {
 		return false
 	}
 	if s.cfg.ErrorRate >= 1 {
 		return true
 	}
-	if s.cfg.Deterministic {
-		period := int64(math.Round(1 / s.cfg.ErrorRate))
-		if period < 1 {
-			period = 1
-		}
-		return n%uint64(period) == 0
-	}
 	s.rngMu.Lock()
 	defer s.rngMu.Unlock()
+	if s.cfg.Deterministic {
+		return s.errInj.next()
+	}
 	return s.rng.Float64() < s.cfg.ErrorRate
 }
 
@@ -333,10 +375,9 @@ func (s *Simulator) HandleUpstream(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	s.reqNum++
-	n := s.reqNum
 	s.mu.Unlock()
 
-	if s.shouldError(n) {
+	if s.shouldError() {
 		if s.cfg.ErrorMode == "drop" {
 			s.record(path, 0, 0, true)
 			if hj, ok := w.(http.Hijacker); ok {

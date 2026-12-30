@@ -187,7 +187,9 @@ Consequences:
 Rationale for the split:
 
 - **Limit (2 GiB)** = hard ceiling. Heap 1 GiB (50 %) + ~1 GiB headroom for metaspace,
-  code cache, threads, direct buffers (4000-connection pool), GC structures and
+  code cache, threads, direct buffers (per-connection cost depends on protocol,
+  buffer configuration and workload — there is no fixed per-connection figure to
+  budget against; § Outbound connection pools), GC structures and
   allocator overhead. Measured idle/low-load RSS in this reference deployment:
   **~218 MiB** (`docker stats`, 10.7 % of the limit) — consistent with the ~240–255 MiB
   bare-image figure in the README; the headroom exists for *peak* load, not steady state.
@@ -495,9 +497,10 @@ against the § Benchmarking workloads, one knob at a time:
    `nofile` ≥ observed peak + ≥ 25 % planning margin (§ Adjusting resources, step
    6). If observed outbound FD usage approaches half the limit, raise `nofile`
    before it binds.
-4. **Re-check native memory** — each connection adds direct buffers; confirm RSS
-   headroom at the chosen container limit (§ Memory sizing scenarios) and re-run the
-   soak (workload 7).
+4. **Re-check native memory** — each connection *may* add direct-buffer/native
+   memory, but there is no fixed per-connection figure (§ Outbound connection
+   pools); confirm RSS headroom at the chosen container limit (§ Memory sizing
+   scenarios) against *observed* growth and re-run the soak (workload 7).
 5. **Watch the saturation signal** — latency approaching the 5 s `acquire-timeout`
    alone is **not** proof of pool saturation (a slow upstream looks the same).
    Confirm with the pool gauges (§ Saturation behaviour): `pending.connections`
