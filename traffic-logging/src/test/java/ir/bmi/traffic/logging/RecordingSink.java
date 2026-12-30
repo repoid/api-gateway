@@ -11,6 +11,8 @@ final class RecordingSink implements TrafficEventSink {
 
     private final List<TrafficEvent> written = new CopyOnWriteArrayList<>();
     private final AtomicInteger writeCalls = new AtomicInteger();
+    private final AtomicInteger flushCalls = new AtomicInteger();
+    private final AtomicInteger closeCalls = new AtomicInteger();
     private final AtomicInteger failuresRemaining = new AtomicInteger();
     private final CountDownLatch enteredWrite = new CountDownLatch(1);
     private final CountDownLatch releaseWrite = new CountDownLatch(1);
@@ -42,6 +44,14 @@ final class RecordingSink implements TrafficEventSink {
         return writeCalls.get();
     }
 
+    int flushCalls() {
+        return flushCalls.get();
+    }
+
+    int closeCalls() {
+        return closeCalls.get();
+    }
+
     @Override
     public void writeBatch(List<TrafficEvent> batch) throws Exception {
         writeCalls.incrementAndGet();
@@ -58,9 +68,11 @@ final class RecordingSink implements TrafficEventSink {
 
     @Override
     public void flush(Duration timeout) {
+        flushCalls.incrementAndGet();
     }
 
     @Override
     public void close(Duration timeout) {
+        closeCalls.incrementAndGet();
     }
 }

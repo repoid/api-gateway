@@ -6,6 +6,8 @@ import ir.bmi.traffic.logging.ErrorClass;
 import ir.bmi.traffic.logging.PolicyResolver;
 import ir.bmi.traffic.logging.TrafficEvent;
 import ir.bmi.traffic.logging.TrafficLoggingPipeline;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.cloud.gateway.route.Route;
@@ -24,6 +26,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class GatewayTrafficGlobalFilter implements GlobalFilter, Ordered {
+
+    private static final Logger log = LoggerFactory.getLogger(GatewayTrafficGlobalFilter.class);
 
     public static final Set<String> DENIED_HEADERS = Set.of(
             "authorization",
@@ -77,7 +81,11 @@ public class GatewayTrafficGlobalFilter implements GlobalFilter, Ordered {
         if (!emitted.compareAndSet(false, true)) {
             return;
         }
-        pipeline.submit(buildEvent(exchange, startNanos, error, cancelled));
+        try {
+            pipeline.submit(buildEvent(exchange, startNanos, error, cancelled));
+        } catch (RuntimeException e) {
+            log.warn("Traffic logging failed to emit event; request path unaffected", e);
+        }
     }
 
     private TrafficEvent buildEvent(ServerWebExchange exchange, long startNanos, Throwable error,
@@ -85,7 +93,7 @@ public class GatewayTrafficGlobalFilter implements GlobalFilter, Ordered {
         Route route = exchange.getAttribute(ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR);
         String routeId = route != null ? route.getId() : UNKNOWN_ROUTE;
         CapturePolicy policy = resolvePolicy(routeId);
-        ClientIdentity identity = identityProvider.resolve(exchange);
+        ClientIdentity identity = resolveIdentity(exchange);
 
         TrafficEvent.Builder builder = TrafficEvent.builder()
                 .occurredAt(Instant.now())
@@ -108,9 +116,23 @@ public class GatewayTrafficGlobalFilter implements GlobalFilter, Ordered {
             builder.capturedHeaders(headers);
         }
         for (TrafficEventEnricher enricher : enrichers) {
-            enricher.enrich(builder, exchange);
+            try {
+                enricher.enrich(builder, exchange);
+            } catch (RuntimeException e) {
+                log.warn("Traffic event enricher failed; event emitted without its contribution", e);
+            }
         }
         return builder.build();
+    }
+
+    private ClientIdentity resolveIdentity(ServerWebExchange exchange) {
+        try {
+            ClientIdentity identity = identityProvider.resolve(exchange);
+            return identity != null ? identity : ClientIdentity.MISSING;
+        } catch (RuntimeException e) {
+            log.warn("Client identity provider failed; event emitted without identity", e);
+            return ClientIdentity.MISSING;
+        }
     }
 
     private CapturePolicy resolvePolicy(String routeId) {

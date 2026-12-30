@@ -257,6 +257,64 @@ class GatewayTrafficGlobalFilterTest {
     }
 
     @Test
+    void emitsEventWithMissingIdentityWhenIdentityProviderFails() {
+        pipeline = new TrafficLoggingPipeline(
+                List.of(new TestDestination()),
+                new ir.bmi.traffic.logging.PipelineSettings.Builder()
+                        .queueCapacity(100)
+                        .batchSize(10)
+                        .maxDelay(Duration.ofMillis(5))
+                        .initialBackoff(Duration.ofMillis(1))
+                        .maxBackoff(Duration.ofMillis(2))
+                        .drainTimeout(Duration.ofSeconds(5))
+                        .build(),
+                null, null);
+        pipeline.start();
+        GatewayTrafficGlobalFilter filter = new GatewayTrafficGlobalFilter(
+                new GatewayTrafficProperties(), pipeline,
+                exchange -> {
+                    throw new IllegalStateException("identity provider exploded");
+                }, List.of());
+        MockServerWebExchange exchange = exchange(MockServerHttpRequest.get("/api/atm/inquiries").build());
+
+        filter.filter(exchange, chain(Mono.empty())).block(Duration.ofSeconds(5));
+        stopPipeline();
+
+        assertThat(events).hasSize(1);
+        assertThat(events.getFirst().identityKind()).isEqualTo(IdentityKind.MISSING);
+        assertThat(events.getFirst().identityValue()).isNull();
+    }
+
+    @Test
+    void emitsEventWhenEnricherFails() {
+        pipeline = new TrafficLoggingPipeline(
+                List.of(new TestDestination()),
+                new ir.bmi.traffic.logging.PipelineSettings.Builder()
+                        .queueCapacity(100)
+                        .batchSize(10)
+                        .maxDelay(Duration.ofMillis(5))
+                        .initialBackoff(Duration.ofMillis(1))
+                        .maxBackoff(Duration.ofMillis(2))
+                        .drainTimeout(Duration.ofSeconds(5))
+                        .build(),
+                null, null);
+        pipeline.start();
+        TrafficEventEnricher failing = (builder, exchange) -> {
+            throw new IllegalStateException("enricher exploded");
+        };
+        TrafficEventEnricher working = (builder, exchange) -> builder.traceId("trace-from-enricher");
+        GatewayTrafficGlobalFilter filter = new GatewayTrafficGlobalFilter(
+                new GatewayTrafficProperties(), pipeline, null, List.of(failing, working));
+        MockServerWebExchange exchange = exchange(MockServerHttpRequest.get("/api/atm/inquiries").build());
+
+        filter.filter(exchange, chain(Mono.empty())).block(Duration.ofSeconds(5));
+        stopPipeline();
+
+        assertThat(events).hasSize(1);
+        assertThat(events.getFirst().traceId()).isEqualTo("trace-from-enricher");
+    }
+
+    @Test
     void upstreamOmitsCredentialsFromUri() {
         GatewayTrafficGlobalFilter filter = filter(new GatewayTrafficProperties());
         MockServerWebExchange exchange = MockServerWebExchange.from(

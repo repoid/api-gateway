@@ -4,12 +4,20 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 class TrafficLoggingPipelineTest {
 
@@ -272,5 +280,149 @@ class TrafficLoggingPipelineTest {
         assertThat(pipeline.isRunning()).isTrue();
         pipeline.stop(Duration.ofSeconds(1));
         assertThat(pipeline.isRunning()).isFalse();
+    }
+
+    @Test
+    void stopDoesNotBlockIndefinitelyWhenWorkerIsStuck() throws InterruptedException {
+        RecordingSink sink = new RecordingSink();
+        sink.blockFirstWrite();
+        TrafficLoggingPipeline pipeline = new TrafficLoggingPipeline(
+                List.of(destination("test", sink)),
+                settings().queueCapacity(10).batchSize(1).build(),
+                null, null);
+
+        pipeline.start();
+        pipeline.submit(event(0));
+        assertThat(sink.awaitEnteredWrite()).isTrue();
+
+        assertTimeoutPreemptively(Duration.ofSeconds(2), () -> pipeline.stop(Duration.ofMillis(200)));
+
+        DestinationHealth health = pipeline.health().getFirst();
+        assertThat(health.state()).isEqualTo(DestinationHealth.State.STOPPING);
+        assertThat(health.dropped()).isZero();
+
+        sink.releaseFirstWrite();
+        awaitState(pipeline, DestinationHealth.State.STOPPED);
+
+        assertThat(sink.written()).hasSize(1);
+        assertThat(sink.flushCalls()).isEqualTo(1);
+        assertThat(sink.closeCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void flushAndCloseAreInvokedExactlyOnceOnShutdown() {
+        RecordingSink sink = new RecordingSink();
+        TrafficLoggingPipeline pipeline = new TrafficLoggingPipeline(
+                List.of(destination("test", sink)),
+                settings().queueCapacity(10).build(),
+                null, null);
+
+        pipeline.start();
+        pipeline.submit(event(0));
+        pipeline.stop(Duration.ofSeconds(5));
+
+        assertThat(sink.flushCalls()).isEqualTo(1);
+        assertThat(sink.closeCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void createsSinkExactlyOncePerDestination() {
+        AtomicInteger sinkCalls = new AtomicInteger();
+        RecordingSink sink = new RecordingSink();
+        TrafficEventDestination counting = new TrafficEventDestination() {
+            @Override
+            public String name() {
+                return "counting";
+            }
+
+            @Override
+            public TrafficEventSink sink() {
+                sinkCalls.incrementAndGet();
+                return sink;
+            }
+        };
+
+        new TrafficLoggingPipeline(List.of(counting), settings().build(), null, null);
+
+        assertThat(sinkCalls.get()).isEqualTo(1);
+    }
+
+    @Test
+    void restartAfterStopReopensAdmission() {
+        RecordingSink sink = new RecordingSink();
+        TrafficLoggingPipeline pipeline = new TrafficLoggingPipeline(
+                List.of(destination("test", sink)),
+                settings().queueCapacity(10).build(),
+                null, null);
+
+        pipeline.start();
+        pipeline.stop(Duration.ofSeconds(1));
+        pipeline.start();
+        pipeline.submit(event(0));
+        pipeline.stop(Duration.ofSeconds(5));
+
+        assertThat(sink.written()).hasSize(1);
+        DestinationHealth health = pipeline.health().getFirst();
+        assertThat(health.state()).isEqualTo(DestinationHealth.State.STOPPED);
+        assertThat(health.dropped()).isZero();
+    }
+
+    @Test
+    void concurrentSubmitDuringShutdownLosesNoEvents() throws Exception {
+        RecordingSink sink = new RecordingSink();
+        TrafficLoggingPipeline pipeline = new TrafficLoggingPipeline(
+                List.of(destination("test", sink)),
+                settings().queueCapacity(64).batchSize(8).build(),
+                null, null);
+        pipeline.start();
+
+        int threads = 8;
+        int perThread = 1_000;
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        CountDownLatch startGate = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+        try {
+            for (int t = 0; t < threads; t++) {
+                int index = t;
+                futures.add(executor.submit(() -> {
+                    startGate.await();
+                    for (int i = 0; i < perThread; i++) {
+                        pipeline.submit(event(index * perThread + i));
+                    }
+                    return null;
+                }));
+            }
+            startGate.countDown();
+            Thread.sleep(20);
+            pipeline.stop(Duration.ofSeconds(5));
+            for (Future<?> future : futures) {
+                future.get(5, TimeUnit.SECONDS);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        awaitState(pipeline, DestinationHealth.State.STOPPED);
+
+        DestinationHealth health = pipeline.health().getFirst();
+        assertThat(health.submitted()).isEqualTo((long) threads * perThread);
+        assertThat(health.accepted() + health.dropped()).isEqualTo(health.submitted());
+        assertThat(sink.written()).hasSize((int) health.accepted());
+        assertThat(health.state()).isEqualTo(DestinationHealth.State.STOPPED);
+    }
+
+    private static void awaitState(TrafficLoggingPipeline pipeline, DestinationHealth.State expected) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            if (pipeline.health().getFirst().state() == expected) {
+                return;
+            }
+            try {
+                TimeUnit.MILLISECONDS.sleep(10);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        assertThat(pipeline.health().getFirst().state()).isEqualTo(expected);
     }
 }

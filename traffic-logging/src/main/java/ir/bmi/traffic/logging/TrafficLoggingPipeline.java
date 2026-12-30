@@ -9,10 +9,12 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 public final class TrafficLoggingPipeline {
 
     private static final long DROP_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
+    private static final long NANOS_PER_MILLI = 1_000_000L;
 
     private final List<Worker> workers;
     private final PipelineSettings settings;
@@ -29,6 +31,8 @@ public final class TrafficLoggingPipeline {
             throw new IllegalArgumentException("at least one destination is required");
         }
         Set<String> names = new HashSet<>();
+        List<String> validatedNames = new ArrayList<>(destinations.size());
+        List<TrafficEventSink> validatedSinks = new ArrayList<>(destinations.size());
         for (TrafficEventDestination destination : destinations) {
             if (destination == null) {
                 throw new IllegalArgumentException("destination must not be null");
@@ -39,22 +43,35 @@ public final class TrafficLoggingPipeline {
             if (!names.add(destination.name())) {
                 throw new IllegalArgumentException("duplicate destination name: " + destination.name());
             }
-            if (destination.sink() == null) {
+            TrafficEventSink sink = destination.sink();
+            if (sink == null) {
                 throw new IllegalArgumentException("destination sink must not be null: " + destination.name());
             }
+            validatedNames.add(destination.name());
+            validatedSinks.add(sink);
         }
         this.settings = settings == null ? PipelineSettings.defaults() : settings;
         this.metrics = metrics == null ? TrafficMetrics.NOOP : metrics;
         this.diagnostics = diagnostics == null ? PipelineDiagnostics.NOOP : diagnostics;
-        this.workers = destinations.stream().map(this::newWorker).toList();
+        List<Worker> newWorkers = new ArrayList<>(validatedNames.size());
+        for (int i = 0; i < validatedNames.size(); i++) {
+            newWorkers.add(newWorker(validatedNames.get(i), validatedSinks.get(i)));
+        }
+        this.workers = List.copyOf(newWorkers);
     }
 
+    /**
+     * Starts worker threads for every destination and reopens event admission. Idempotent; a no-op
+     * while already running.
+     */
     public synchronized void start() {
         if (running) {
             return;
         }
         running = true;
         for (Worker worker : workers) {
+            worker.admissionClosed = false;
+            worker.drainDeadline = Long.MAX_VALUE;
             worker.state = DestinationHealth.State.RUNNING;
             worker.thread = new Thread(() -> runWorker(worker), "traffic-logging-" + worker.name);
             worker.thread.setDaemon(true);
@@ -62,6 +79,13 @@ public final class TrafficLoggingPipeline {
         }
     }
 
+    /**
+     * Closes admission, signals all workers to drain within {@code drainTimeout} (falling back to the
+     * configured drain timeout when null), and joins each worker within the remaining budget. Returns
+     * within roughly the budget even when a worker is stuck: a worker still alive after the budget keeps
+     * the {@link DestinationHealth.State#STOPPING} state and its queue is abandoned; it reaches
+     * {@link DestinationHealth.State#STOPPED} on its own exit. Never blocks indefinitely on a worker.
+     */
     public synchronized void stop(Duration drainTimeout) {
         if (!running) {
             return;
@@ -74,22 +98,28 @@ public final class TrafficLoggingPipeline {
             worker.state = DestinationHealth.State.STOPPING;
         }
         for (Worker worker : workers) {
-            long remainingMillis = TimeUnit.NANOSECONDS.toMillis(Math.max(0, deadline - System.nanoTime()));
+            long remainingNanos = deadline - System.nanoTime();
+            if (remainingNanos <= 0) {
+                break;
+            }
+            long joinMillis = (remainingNanos + NANOS_PER_MILLI - 1) / NANOS_PER_MILLI;
             try {
-                worker.thread.join(remainingMillis);
+                worker.thread.join(joinMillis);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                break;
             }
         }
         for (Worker worker : workers) {
             if (worker.thread.isAlive()) {
                 diagnostics.warn(worker.name, "worker still alive after drain timeout; abandoning queue");
+            } else {
+                worker.state = DestinationHealth.State.STOPPED;
             }
-            dropLeftovers(worker, "drain-timeout");
-            worker.state = DestinationHealth.State.STOPPED;
         }
     }
 
+    /** Stops the pipeline using the configured drain timeout. */
     public void close() {
         stop(null);
     }
@@ -98,6 +128,12 @@ public final class TrafficLoggingPipeline {
         return running;
     }
 
+    /**
+     * Fans one event out to every destination worker. Non-blocking for the drop-based overflow policies;
+     * events submitted after admission closes are counted as dropped with reason
+     * {@code pipeline-not-running}. Every submitted event is accounted for exactly once as accepted or
+     * dropped.
+     */
     public void submit(TrafficEvent event) {
         if (event == null) {
             return;
@@ -107,47 +143,67 @@ public final class TrafficLoggingPipeline {
         }
     }
 
+    /** Point-in-time health snapshot of every destination worker, in construction order. */
     public List<DestinationHealth> health() {
         return workers.stream().map(this::snapshot).toList();
     }
 
     private void submitTo(Worker worker, TrafficEvent event) {
         worker.submitted.incrementAndGet();
-        if (!running) {
-            noteDrop(worker, "pipeline-not-running");
-            metrics.eventSubmitted(worker.name, false);
-            return;
-        }
         boolean accepted;
+        worker.admissionLock.lock();
+        try {
+            if (worker.admissionClosed || !running) {
+                accepted = false;
+                noteDrop(worker, "pipeline-not-running");
+            } else {
+                accepted = offer(worker, event);
+            }
+        } finally {
+            worker.admissionLock.unlock();
+        }
+        if (accepted) {
+            worker.accepted.incrementAndGet();
+        }
+        metrics.eventSubmitted(worker.name, accepted);
+    }
+
+    private boolean offer(Worker worker, TrafficEvent event) {
         switch (settings.overflowPolicy()) {
-            case DROP_NEWEST -> accepted = worker.queue.offer(event);
+            case DROP_NEWEST -> {
+                boolean accepted = worker.queue.offer(event);
+                if (!accepted) {
+                    noteDrop(worker, "queue-full");
+                }
+                return accepted;
+            }
             case DROP_OLDEST -> {
                 if (worker.queue.offer(event)) {
-                    accepted = true;
-                } else {
-                    if (worker.queue.poll() != null) {
-                        noteDrop(worker, "queue-full");
-                    }
-                    accepted = worker.queue.offer(event);
+                    return true;
                 }
+                if (worker.queue.poll() != null) {
+                    noteDrop(worker, "queue-full");
+                }
+                boolean accepted = worker.queue.offer(event);
+                if (!accepted) {
+                    noteDrop(worker, "queue-full");
+                }
+                return accepted;
             }
             case BLOCK -> {
                 try {
                     worker.queue.put(event);
-                    accepted = true;
+                    return true;
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    accepted = false;
+                    noteDrop(worker, "interrupted");
+                    return false;
                 }
             }
-            default -> accepted = false;
+            default -> {
+                return false;
+            }
         }
-        if (accepted) {
-            worker.accepted.incrementAndGet();
-        } else {
-            noteDrop(worker, "queue-full");
-        }
-        metrics.eventSubmitted(worker.name, accepted);
     }
 
     private void runWorker(Worker worker) {
@@ -161,8 +217,56 @@ public final class TrafficLoggingPipeline {
                     dropLeftovers(worker, "drain-timeout");
                 }
             }
+            sweepAfterLoop(worker);
         } finally {
             worker.state = DestinationHealth.State.STOPPED;
+        }
+    }
+
+    private void sweepAfterLoop(Worker worker) {
+        List<TrafficEvent> leftovers;
+        worker.admissionLock.lock();
+        try {
+            worker.admissionClosed = true;
+            leftovers = drainAll(worker);
+        } finally {
+            worker.admissionLock.unlock();
+        }
+        if (!leftovers.isEmpty()) {
+            if (System.nanoTime() >= worker.drainDeadline) {
+                worker.dropped.addAndGet(leftovers.size());
+                metrics.eventDropped(worker.name, "drain-timeout");
+                diagnostics.warn(worker.name, "dropped " + leftovers.size()
+                        + " event(s) admitted during shutdown (drain-timeout)");
+            } else {
+                writeBatchWithRetry(worker, leftovers);
+            }
+        }
+        closeSink(worker);
+    }
+
+    private List<TrafficEvent> drainAll(Worker worker) {
+        List<TrafficEvent> drained = new ArrayList<>();
+        TrafficEvent event;
+        while ((event = worker.queue.poll()) != null) {
+            drained.add(event);
+        }
+        return drained;
+    }
+
+    private void closeSink(Worker worker) {
+        Duration budget = Duration.ofNanos(Math.max(0, worker.drainDeadline - System.nanoTime()));
+        try {
+            worker.sink.flush(budget);
+        } catch (Exception e) {
+            worker.lastError = e.getClass().getSimpleName() + ": " + e.getMessage();
+            diagnostics.error(worker.name, "failed to flush sink on shutdown", e);
+        }
+        try {
+            worker.sink.close(budget);
+        } catch (Exception e) {
+            worker.lastError = e.getClass().getSimpleName() + ": " + e.getMessage();
+            diagnostics.error(worker.name, "failed to close sink on shutdown", e);
         }
     }
 
@@ -268,10 +372,10 @@ public final class TrafficLoggingPipeline {
                 worker.lastError);
     }
 
-    private Worker newWorker(TrafficEventDestination destination) {
+    private Worker newWorker(String name, TrafficEventSink sink) {
         Worker worker = new Worker();
-        worker.name = destination.name();
-        worker.sink = destination.sink();
+        worker.name = name;
+        worker.sink = sink;
         worker.queue = new ArrayBlockingQueue<>(settings.queueCapacity());
         return worker;
     }
@@ -282,6 +386,9 @@ public final class TrafficLoggingPipeline {
         private TrafficEventSink sink;
         private BlockingQueue<TrafficEvent> queue;
         private Thread thread;
+
+        private final ReentrantLock admissionLock = new ReentrantLock();
+        private volatile boolean admissionClosed;
 
         private final AtomicLong submitted = new AtomicLong();
         private final AtomicLong accepted = new AtomicLong();
